@@ -39,7 +39,7 @@
 # list the notebook's Pascal MX230 as current) is not: the kernel-7.x
 # workarounds in scripts/build-nvidia.sh would need re-deriving. The
 # watcher therefore reports a newer branch without ever proposing it.
-ARG NVIDIA_VERSION=580.196.07
+ARG NVIDIA_VERSION=580.196.11
 ARG LIBFPRINT_REPO=https://github.com/lbssousa/libfprint.git
 # Pinned to a tag, not a branch: a tag is an immutable, reviewed
 # release point, so bumping this value is a deliberate, visible change.
