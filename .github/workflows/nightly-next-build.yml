@@ -14,14 +14,12 @@ name: Nightly next build
 # uses the `actions: write` token to start that run explicitly.
 #
 # Unlike upstream, this doesn't wait on any junction PR: the `next`
-# branch here tracks upstream's *published :next image*, which upstream
-# refreshes nightly at this same hour, so a dispatch now can in
-# principle race upstream's own nightly build landing. If the base
-# digest resolves before upstream's retag, :next simply carries the
-# previous night's base for one cycle; renovate.json5 opens a PR
-# against the `next` branch when the digest does move. That's a
-# one-cycle delay on a bleeding-edge tag, not a correctness problem,
-# and it avoids adding an hours-long wait to pick up the base.
+# branch here builds on upstream's *published :next image*, pinned by
+# digest in that branch's Containerfile. The nightly run therefore
+# rebuilds on whatever base the branch pins; it does not pick up a new
+# upstream :next by itself. Renovate resolves its config from the
+# default branch and only bumps the `main` pins (see renovate.json5),
+# so the :next digests on the `next` branch are bumped by hand.
 
 on:
   schedule:
