@@ -60,7 +60,7 @@ ARG PAM_U2F_REPO=https://github.com/Yubico/pam-u2f.git
 ARG PAM_U2F_REF=pam_u2f-1.4.0
 
 # OpenSSH, rebuilt with files/openssh-askpass-notify.patch. The base
-# image's ssh is plain upstream 10.6p1; the patch makes notify_start()
+# image's ssh is plain upstream 10.6p2; the patch makes notify_start()
 # (the "Confirm user presence for key ..." request for FIDO keys) honour
 # SSH_ASKPASS_REQUIRE the way read_passphrase() already does, so with
 # SSH_ASKPASS_REQUIRE=prefer the touch request goes to the askpass dialog
@@ -69,8 +69,8 @@ ARG PAM_U2F_REF=pam_u2f-1.4.0
 # base image's: openssh-probe fails the build when it doesn't, so a base
 # bump that moves to a new OpenSSH needs this pin (and the checksum)
 # bumped with it rather than silently downgrading ssh.
-ARG OPENSSH_VERSION=10.6p1
-ARG OPENSSH_SHA256=a9dc9565dffe8640f64d863cd29a32bc4a3dbdec0566a7fc44c5d6ee767d5f39
+ARG OPENSSH_VERSION=10.6p2
+ARG OPENSSH_SHA256=9ae44872090cf2f06b3cf9ff147e7f16f309671340763ed2f99248398ae29d5b
 
 # GCR's ssh-agent wrapper (gcr-ssh-agent) and askpass (gcr4-ssh-askpass),
 # rebuilt with files/gcr-ssh-agent-fido-prompts.patch so FIDO ("sk") keys
@@ -147,8 +147,8 @@ ARG IMAGE_TAG=testing
 # Containerfile changes needed. Keeping both pins here, not only in
 # the workflow, gives Renovate a single place to bump digests in.
 # ---------------------------------------------------------------------
-ARG BASE_IMAGE=ghcr.io/projectbluefin/dakota:testing@sha256:f0220d0cb68d5628de4101c620202a630739733c315b246ff849c54978835933
-ARG BASE_IMAGE_GAMING=ghcr.io/projectbluefin/dakota-gaming:testing@sha256:eaba6dc03f30db9122e5aa4e2f32d6bc3e8e725e518786f9baf48114a9828fa3
+ARG BASE_IMAGE=ghcr.io/projectbluefin/dakota:testing@sha256:516261d51029307b611dd084404b63b6edc969f091dc4ea724e36350d67325a1
+ARG BASE_IMAGE_GAMING=ghcr.io/projectbluefin/dakota-gaming:testing@sha256:d241c3d7a0727610f4e0760c8f1500a8f03020ac876b352384d66ab9155d0180
 # ^ resolved via (re-run before every build — these drift):
 #   skopeo inspect docker://ghcr.io/projectbluefin/dakota:testing | jq -r .Digest
 #   skopeo inspect docker://ghcr.io/projectbluefin/dakota-gaming:testing | jq -r .Digest
@@ -164,8 +164,8 @@ FROM ${BASE_IMAGE} AS dakota-base
 #                          kernel-src-builder reconstructs a build tree
 #                          from.
 #   /kernel-module-abi.json  the authoritative layout of `struct module`,
-#                          read out of the image's own
-#                          /usr/lib/modules/<kver>/vmlinux .BTF section.
+#                          read out of the .BTF section of the image's
+#                          own kernel (see "vmlinux" below).
 #                          nvidia-builder checks the modules it built
 #                          against this, so a build tree that diverged
 #                          from this kernel fails the build instead of
@@ -178,6 +178,15 @@ FROM ${BASE_IMAGE} AS dakota-base
 #                          produce one — a full kernel compile, for
 #                          information the image already contains. See
 #                          scripts/gen-module-symvers.py.
+#
+# vmlinux: Dakota stopped shipping /usr/lib/modules/<kver>/vmlinux on
+# 2026-12-03 (projectbluefin/dakota#1979, ~0.5 GB of debug kernel per
+# image), so when it is missing this stage recovers it from the same
+# directory's vmlinuz with scripts/extract-vmlinux.py. The bzImage
+# payload is vmlinux minus its symbol table and debug sections; every
+# section both scripts read for the kernel survives, and on the last
+# base that still shipped both files the two give byte-identical
+# results. A shipped vmlinux, if one ever comes back, is still preferred.
 #
 # Fails loudly and early if the image doesn't even ship the .config —
 # that would mean Dakota's kernel packaging changed more deeply than the
@@ -192,6 +201,7 @@ FROM dakota-base AS kernel-headers
 COPY scripts/kernel_elf.py /kernel_elf.py
 COPY scripts/module-abi.py /module-abi.py
 COPY scripts/gen-module-symvers.py /gen-module-symvers.py
+COPY scripts/extract-vmlinux.py /extract-vmlinux.py
 RUN set -eux; \
     kver="$(basename "$(ls -d /usr/lib/modules/*/ | head -n1)")"; \
     echo "$kver" > /kernel-version; \
@@ -204,9 +214,16 @@ RUN set -eux; \
         exit 1; \
     fi; \
     cp "/usr/lib/modules/$kver/config" /kernel-config; \
-    python3 /module-abi.py extract "$kver" \
-        "/usr/lib/modules/$kver/vmlinux" /kernel-module-abi.json; \
-    python3 /gen-module-symvers.py "/usr/lib/modules/$kver" /kernel-module-symvers
+    vmlinux="/usr/lib/modules/$kver/vmlinux"; \
+    if [ ! -f "$vmlinux" ]; then \
+        vmlinux=/tmp/vmlinux; \
+        python3 /extract-vmlinux.py "/usr/lib/modules/$kver/vmlinuz" \
+            "$vmlinux" "$kver"; \
+    fi; \
+    python3 /module-abi.py extract "$kver" "$vmlinux" /kernel-module-abi.json; \
+    python3 /gen-module-symvers.py "/usr/lib/modules/$kver" \
+        /kernel-module-symvers "$vmlinux"; \
+    rm -f /tmp/vmlinux
 
 # ---------------------------------------------------------------------
 # kernel-src-builder — Fedora used only as a build environment;

@@ -236,11 +236,16 @@ def module_name_for(ko_path, kernel_dir):
 
 
 def main(argv):
-    if len(argv) != 3:
-        print(f"usage: {argv[0]} <modules-dir> <out-file>", file=sys.stderr)
+    if len(argv) not in (3, 4):
+        print(f"usage: {argv[0]} <modules-dir> <out-file> [<vmlinux>]",
+              file=sys.stderr)
         return 2
     modules_dir, out_path = argv[1], argv[2]
-    vmlinux = os.path.join(modules_dir, "vmlinux")
+    # Dakota stopped shipping <modules-dir>/vmlinux (projectbluefin/dakota
+    # #1979); the Containerfile then passes one recovered from vmlinuz by
+    # extract-vmlinux.py.
+    vmlinux = argv[3] if len(argv) == 4 else os.path.join(modules_dir,
+                                                          "vmlinux")
     # Only kernel/ is walked, never extra/: that is where this repo installs
     # its own NVIDIA modules, and letting a previous build's output feed the
     # next build's symbol list would be both circular and stale.
@@ -249,8 +254,8 @@ def main(argv):
     if not os.path.isfile(vmlinux):
         print(f"ERROR: {vmlinux} does not exist, so the kernel's own exports "
               f"can't be read.", file=sys.stderr)
-        print("This image cannot be used without falling back to building "
-              "vmlinux from source.", file=sys.stderr)
+        print("Pass one recovered from vmlinuz with extract-vmlinux.py as "
+              "the third argument.", file=sys.stderr)
         return 1
     if not os.path.isdir(kernel_dir):
         print(f"ERROR: {kernel_dir} does not exist.", file=sys.stderr)
