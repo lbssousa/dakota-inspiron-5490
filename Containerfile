@@ -164,8 +164,8 @@ FROM ${BASE_IMAGE} AS dakota-base
 #                          kernel-src-builder reconstructs a build tree
 #                          from.
 #   /kernel-module-abi.json  the authoritative layout of `struct module`,
-#                          read out of the image's own
-#                          /usr/lib/modules/<kver>/vmlinux .BTF section.
+#                          read out of the .BTF section of the image's
+#                          own kernel (see "vmlinux" below).
 #                          nvidia-builder checks the modules it built
 #                          against this, so a build tree that diverged
 #                          from this kernel fails the build instead of
@@ -178,6 +178,15 @@ FROM ${BASE_IMAGE} AS dakota-base
 #                          produce one — a full kernel compile, for
 #                          information the image already contains. See
 #                          scripts/gen-module-symvers.py.
+#
+# vmlinux: Dakota stopped shipping /usr/lib/modules/<kver>/vmlinux on
+# 2026-12-03 (projectbluefin/dakota#1979, ~0.5 GB of debug kernel per
+# image), so when it is missing this stage recovers it from the same
+# directory's vmlinuz with scripts/extract-vmlinux.py. The bzImage
+# payload is vmlinux minus its symbol table and debug sections; every
+# section both scripts read for the kernel survives, and on the last
+# base that still shipped both files the two give byte-identical
+# results. A shipped vmlinux, if one ever comes back, is still preferred.
 #
 # Fails loudly and early if the image doesn't even ship the .config —
 # that would mean Dakota's kernel packaging changed more deeply than the
@@ -192,6 +201,7 @@ FROM dakota-base AS kernel-headers
 COPY scripts/kernel_elf.py /kernel_elf.py
 COPY scripts/module-abi.py /module-abi.py
 COPY scripts/gen-module-symvers.py /gen-module-symvers.py
+COPY scripts/extract-vmlinux.py /extract-vmlinux.py
 RUN set -eux; \
     kver="$(basename "$(ls -d /usr/lib/modules/*/ | head -n1)")"; \
     echo "$kver" > /kernel-version; \
@@ -204,9 +214,16 @@ RUN set -eux; \
         exit 1; \
     fi; \
     cp "/usr/lib/modules/$kver/config" /kernel-config; \
-    python3 /module-abi.py extract "$kver" \
-        "/usr/lib/modules/$kver/vmlinux" /kernel-module-abi.json; \
-    python3 /gen-module-symvers.py "/usr/lib/modules/$kver" /kernel-module-symvers
+    vmlinux="/usr/lib/modules/$kver/vmlinux"; \
+    if [ ! -f "$vmlinux" ]; then \
+        vmlinux=/tmp/vmlinux; \
+        python3 /extract-vmlinux.py "/usr/lib/modules/$kver/vmlinuz" \
+            "$vmlinux" "$kver"; \
+    fi; \
+    python3 /module-abi.py extract "$kver" "$vmlinux" /kernel-module-abi.json; \
+    python3 /gen-module-symvers.py "/usr/lib/modules/$kver" \
+        /kernel-module-symvers "$vmlinux"; \
+    rm -f /tmp/vmlinux
 
 # ---------------------------------------------------------------------
 # kernel-src-builder — Fedora used only as a build environment;

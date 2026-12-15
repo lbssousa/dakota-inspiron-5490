@@ -328,7 +328,7 @@ resolved:
 
 | what | where | how it is stored |
 | --- | --- | --- |
-| built-in exports | `/usr/lib/modules/<kver>/vmlinux` | `__ksymtab` (a `struct kernel_symbol` per export: three PREL32 refs — value, name, namespace), `__kflagstab` (one byte per export), `__ksymtab_strings` |
+| built-in exports | `/usr/lib/modules/<kver>/vmlinux` (recovered from `vmlinuz` since Dakota stopped shipping it; see below) | `__ksymtab` (a `struct kernel_symbol` per export: three PREL32 refs — value, name, namespace), `__kflagstab` (one byte per export), `__ksymtab_strings` |
 | module exports | `/usr/lib/modules/<kver>/kernel/**/*.ko` | the same sections, plus the per-export `__ksymtab_<name>` / `__flags_<name>` / `__kstrtabns_<name>` labels in each module's symbol table |
 
 `scripts/gen-module-symvers.py` reads both and writes `Module.symvers` in
@@ -379,6 +379,38 @@ vmlinux` instead of failing. That was already true before this change
 (the copied file list never included `vmlinux`), it means no `pahole` is
 needed in `nvidia-builder`, and module BTF is introspection metadata for
 BPF tooling — unrelated to whether the module loads.
+
+### Recovering `vmlinux` from `vmlinuz`
+
+Dakota stopped shipping `/usr/lib/modules/<kver>/vmlinux` on 2026-12-03
+([projectbluefin/dakota#1979](https://github.com/projectbluefin/dakota/pull/1979)):
+it is a ~0.5 GB debug kernel that nothing in the running image reads,
+and Dakota's boot layer now fails its own build if the file comes back.
+That broke `kernel-headers` on every base image from then on, because
+both `gen-module-symvers.py` and `module-abi.py` read it.
+
+The kernel is still there, as `vmlinuz`. An x86 bzImage's compressed
+payload is `vmlinux.bin`, which `arch/x86/boot/compressed/Makefile`
+produces with `objcopy -R .comment -S vmlinux`. `-S` drops the symbol
+table and the non-allocated debug sections, but every allocated section
+survives, and those are exactly the ones read for the kernel:
+`__ksymtab`, `__kflagstab` and `__ksymtab_strings` for the exports, and
+`.BTF` for `struct module`. Neither script reads the kernel's `.symtab`.
+
+`scripts/extract-vmlinux.py` finds the payload through the boot protocol
+header (`payload_offset`/`payload_length`, protocol 2.08+) rather than by
+scanning for magic bytes, checks that the header's release string
+matches `<kver>`, and decompresses it with the standard library (gzip,
+zstd via Python 3.14's `compression.zstd`, xz, bzip2 or lzma; lz4 and
+lzo are a hard error). Secure Boot signing doesn't get in the way: the
+signature is a PE certificate table appended to the file and moves none
+of those fields. `kernel-headers` uses it only when the shipped
+`vmlinux` is missing.
+
+Checked against the 2026-10-29 `:testing` base, the last one that
+shipped both files: the real `vmlinux` and the one recovered from its
+`vmlinuz` give a byte-identical `Module.symvers` (29,414 exports) and
+the same `struct module` layout.
 
 ## `struct module` layout must match the running kernel
 
@@ -489,10 +521,13 @@ effect, so a future divergence from any other cause is still caught.
    `GCC_PLUGIN_RANDSTRUCT` lives, which genuinely reorders structs —
    stay policed.
 2. **`scripts/module-abi.py` verifies the built modules structurally.**
-   The Dakota base image ships `/usr/lib/modules/<kver>/vmlinux` with a
-   `.BTF` section, i.e. the running kernel's own `struct module` layout
-   as ground truth. `kernel-headers` extracts it to
-   `/kernel-module-abi.json`; `build-nvidia.sh` then asserts, for every
+   The Dakota kernel carries a `.BTF` section, i.e. the running
+   kernel's own `struct module` layout as ground truth.
+   `kernel-headers` reads it from `/usr/lib/modules/<kver>/vmlinux`, or,
+   since Dakota stopped shipping that file, from the `vmlinux` recovered
+   out of `vmlinuz` (see ["Recovering `vmlinux` from
+   `vmlinuz`"](#recovering-vmlinux-from-vmlinuz)), and writes the
+   layout to `/kernel-module-abi.json`; `build-nvidia.sh` then asserts, for every
    `.ko` it just built and before packaging any of them, that
    `sizeof(struct module)` and both relocation offsets agree with it.
    The script is stdlib-only, with its own small ELF and BTF readers —
@@ -504,8 +539,9 @@ effect, so a future divergence from any other cause is still caught.
    to confirm a suspect `.ko` on real hardware:
 
    ```bash
-   python3 scripts/module-abi.py extract "$(uname -r)" \
-       "/usr/lib/modules/$(uname -r)/vmlinux" /tmp/abi.json
+   python3 scripts/extract-vmlinux.py "/usr/lib/modules/$(uname -r)/vmlinuz" \
+       /tmp/vmlinux "$(uname -r)"
+   python3 scripts/module-abi.py extract "$(uname -r)" /tmp/vmlinux /tmp/abi.json
    python3 scripts/module-abi.py verify /tmp/abi.json \
        /usr/lib/modules/"$(uname -r)"/extra/*.ko
    ```
@@ -1694,16 +1730,17 @@ podman run --rm localhost/dakota-inspiron-5490:dev modinfo nvidia-modeset
 podman run --rm localhost/dakota-inspiron-5490:dev modinfo -F signer nvidia
 podman run --rm localhost/dakota-inspiron-5490:dev bootc container lint
 
-# The built image contains both the kernel's vmlinux and the modules, so
+# The built image contains both the kernel (vmlinuz) and the modules, so
 # the struct module ABI check can be re-run against the finished image —
 # nvidia-builder already gated the build on it, but this confirms it
 # end-to-end on what actually shipped:
-podman run --rm -v "$PWD/scripts/module-abi.py:/module-abi.py:ro,Z" \
+podman run --rm -v "$PWD/scripts:/s:ro,Z" \
   localhost/dakota-inspiron-5490:dev sh -c '
     kver="$(basename "$(ls -d /usr/lib/modules/*/ | head -n1)")"
-    python3 /module-abi.py extract "$kver" \
-        "/usr/lib/modules/$kver/vmlinux" /tmp/abi.json
-    python3 /module-abi.py verify /tmp/abi.json \
+    python3 /s/extract-vmlinux.py "/usr/lib/modules/$kver/vmlinuz" \
+        /tmp/vmlinux "$kver"
+    python3 /s/module-abi.py extract "$kver" /tmp/vmlinux /tmp/abi.json
+    python3 /s/module-abi.py verify /tmp/abi.json \
         /usr/lib/modules/"$kver"/extra/*.ko'
 ```
 
