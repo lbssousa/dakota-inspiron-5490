@@ -1,28 +1,32 @@
 # dakota-inspiron-5490
 
 A customized [Bluefin Dakota](https://docs.projectbluefin.io/dakota/)
-image with four components baked in via downstream OCI image layering
-(not by forking the upstream BuildStream build — see ["Why downstream
-instead of forking
+image built for **one specific notebook, the Dell Inspiron 14 5490**,
+not for NVIDIA hardware in general. The components below are baked in
+via downstream OCI image layering (not by forking the upstream
+BuildStream build — see ["Why downstream instead of forking
 BuildStream"](#why-downstream-instead-of-forking-buildstream) below).
-It is built for one notebook, the Dell Inspiron 14 5490 (GeForce MX230,
-Goodix 538d fingerprint reader); the project and its images used to be
-called `dakota-nvidia-580`.
 
-> **This `next` branch lags `main`.** Upstream's `:next` images have not
-> been rebuilt since 2026-10-04 and lack what `main` now requires
-> (OpenSSH 10.6p1, Dakota's Secure Boot chain), so `main` cannot be
-> merged here yet. Until then this branch only follows renames.
+Target hardware:
 
-Components:
+| Component   | Detail                                                        |
+|-------------|---------------------------------------------------------------|
+| Model       | Dell Inspiron 14 5490 (regulatory model P116G)                |
+| CPU / iGPU  | Intel Comet Lake-U (10th gen Core), UHD Graphics (`8086:9b41`) |
+| dGPU        | NVIDIA GeForce MX230, GP108M / Pascal (`10de:1d11`)           |
+| Fingerprint | Goodix 538d (`27c6:538d`)                                     |
+
+The image may boot on other machines, but nothing here is tested or
+tuned for them. Dell doesn't publish an internal codename for this
+model, so the repo and images use the model name.
 
 - **Proprietary NVIDIA driver on the legacy 580.xxx branch** — needed
-  because the target GPU is from a generation no longer supported by
-  the official `dakota-nvidia`/`dakota-nvidia-gaming` variants, which
-  track the newer branch (~610.x/615.x as of 2026).
+  because the notebook's GeForce MX230 is a Pascal GPU, a generation no
+  longer supported by the official `dakota-nvidia`/`dakota-nvidia-gaming`
+  variants, which track the newer branch (~610.x/615.x as of 2026).
 - **[lbssousa/libfprint](https://github.com/lbssousa/libfprint) fork**
-  (pinned to tag `v1.94.10-goodix538d.2`), adding support for the
-  Goodix 538d fingerprint reader — the same fork used in
+  (pinned to tag `v1.94.100-goodix538d.2`), adding support for the
+  notebook's Goodix 538d fingerprint reader — the same fork used in
   [lbssousa/bluefin-initial-setup](https://github.com/lbssousa/bluefin-initial-setup)
   (`playbooks/dakota/libfprint.yml`), which installs it at **runtime**
   via distrobox for Dakota hosts not using this custom image. Here it
@@ -40,33 +44,93 @@ Components:
   needed to authenticate with a YubiKey over FIDO2/U2F. Neither can
   come from Homebrew: PAM modules must live in the system's PAM module
   directory (found by `pam-u2f-probe`, same trick as `libfprint-probe`
-  below) to be loadable by `gdm`/`sudo`/`su` at all. Its own runtime
-  dependency, `libfido2`, is deliberately **not** baked in here — it's
-  left to `brew install libfido2`, matching what
-  [lbssousa/bluefin-initial-setup](https://github.com/lbssousa/bluefin-initial-setup)
-  (`playbooks/yubikey.yml`) already documents for Fedora Dakota hosts.
-  Actually wiring `pam_u2f.so` into `/etc/pam.d` (enabling YubiKey PAM
-  auth) is **out of scope for this image** — this repo only ensures
-  the library and executable exist; see
-  [`playbooks/dakota/yubikey.yml`](https://github.com/lbssousa/bluefin-initial-setup/blob/main/playbooks/dakota/yubikey.yml)
-  in bluefin-initial-setup for the current state of that (as of this
-  writing, deliberately left out there too, since Dakota has no
-  `authselect`) — though `/etc/pam.d/system-auth` on this image's base
-  turns out to be a plain, directly-editable file (confirmed by
-  inspecting the published image), not `authselect`-templated, so that
-  gap may be easier to close than documented there.
-- **Epson printer support** (CUPS `rastertoepson` filter + `ecbd`
-  network-discovery daemon), extracted from Epson's binary
-  `epson-printer-utility` RPM the same way as in
-  [ublue-os/bluefin](https://github.com/ublue-os/bluefin)
-  (`build_files/20-epson.sh`) — downloaded and unpacked rather than
-  installed via `rpm`/`dnf`, since Dakota has neither. This repo does
-  **not** ship the RPM's Qt5 setup/maintenance GUI (Dakota/GNOME OS has
-  no Qt5 runtime, and bundling one just for an optional utility isn't
-  worth the image-size cost; printing itself doesn't need it — see
-  ["Known limitations"](#known-limitations)). Nor does it install bluefin's `epson-inkjet-printer-escpr`
-  driver package, which needs building from source against
-  `cups-devel`/autotools, not present on Dakota.
+  below) to be loadable by `gdm`/`sudo`/`su` at all. Its runtime
+  dependency, `libfido2` (plus `libcbor`, the `fido2-token`/`-cred`/
+  `-assert` tools and systemd's `60-fido-id.rules`, which grants the
+  logged-in user access to the key's hidraw node), already ships in the
+  Dakota base, so no `brew install libfido2` is needed; the build fails
+  if that ever stops being true.
+  The image ships it inactive: no PAM file names `pam_u2f.so` until
+  `ujust yubikey-u2f enable` adds it to `/etc/pam.d/system-auth`, a
+  plain file on this base (no `authselect`), along with the sandbox
+  drop-in polkit needs (see ["Managing the YubiKey"](#managing-the-yubikey-ujust-yubikey)).
+  Upstream is adding the same package, also inactive
+  ([projectbluefin/dakota#1901](https://github.com/projectbluefin/dakota/pull/1901));
+  once a base carries it, this build can go, since both install to the
+  same directory.
+- **OpenSSH with a touch-prompt patch** — `ssh`, `ssh-agent` and
+  `ssh-keygen` rebuilt from the upstream tarball plus
+  `files/openssh-askpass-notify.patch`, which makes `notify_start()`
+  honour `SSH_ASKPASS_REQUIRE`. Stock OpenSSH sends the "Confirm user
+  presence for key …" request to the terminal whenever stderr is a tty,
+  even with `SSH_ASKPASS_REQUIRE=prefer`, so a FIDO/resident key's PIN
+  shows up in the graphical askpass dialog but the YubiKey touch
+  request doesn't. With the patch both go to the dialog. Same patch as
+  lbssousa/omarchy-setup's `openssh-askpass` playbook. The version must
+  match the base's (`openssh-probe` fails the build otherwise); bump
+  `OPENSSH_VERSION`/`OPENSSH_SHA256` together with a base that moves to
+  a new OpenSSH. Only the three programs that call `notify_start()` are
+  replaced; `sshd` and `ssh-sk-helper` stay as shipped. It is configured
+  with `--with-security-key-builtin` so `ssh`/`ssh-keygen` default to the
+  `internal` SK provider (the base's `ssh-sk-helper`) like the base's own
+  build; without it `ssh-keygen -K` fails with "Cannot download keys
+  without provider".
+- **GCR's ssh-agent with security key prompts** — `gcr-ssh-agent` and
+  `gcr4-ssh-askpass` rebuilt from gcr (pinned to the base's version)
+  plus `files/gcr-ssh-agent-fido-prompts.patch`. As shipped,
+  `gcr-ssh-agent` starts OpenSSH's `ssh-agent` with no askpass, and
+  signing with a FIDO ("sk") key happens inside that `ssh-agent`. It
+  falls back to `/usr/libexec/ssh-askpass`, which Dakota doesn't have,
+  so the PIN prompt fails ("agent refused operation") and the touch
+  request is never shown
+  ([gcr#116](https://gitlab.gnome.org/GNOME/gcr/-/issues/116),
+  [gcr#136](https://gitlab.gnome.org/GNOME/gcr/-/issues/136)).
+  `gcr4-ssh-askpass` also turned confirmations (`ssh-add -c` keys) and
+  touch notifications into password prompts. With the patch:
+  - the PIN prompt is a GNOME system prompt, and the PIN is never
+    looked up in or saved to the login keyring;
+  - an `ssh-add -c` key gets an Allow/Cancel prompt;
+  - the touch request shows a prompt that closes by itself once the key
+    is touched.
+
+  The patch is based on the still-open
+  [gcr!173](https://gitlab.gnome.org/GNOME/gcr/-/merge_requests/173),
+  but differs from it in two ways. gcr!173 drops the touch notification,
+  while this patch shows it. gcr!173 also changes `libgcr-4`, while this
+  patch changes only the two executables, which keep using the base's
+  own `libgcr-4`/`gck-2`. `gcr-probe` fails the build when the base's gcr
+  differs from `GCR_REF`, so bump the two together. The
+  `gcr-ssh-agent.socket` user unit stays disabled, as on stock Dakota;
+  enable it with `systemctl --user enable --now gcr-ssh-agent.socket`.
+- **Printing fixes in libcupsfilters** — `libcupsfilters.so.2` rebuilt
+  from the base's version (2.2.1) plus two upstream fixes, so printing
+  works: `files/libcupsfilters-flush-pdf-before-page-count.patch`
+  ([libcupsfilters#167](https://github.com/OpenPrinting/libcupsfilters/pull/167),
+  PDF jobs failing with "Missing Root object"; also in the base as
+  projectbluefin/dakota#1724) and
+  `files/libcupsfilters-banner-close-output.patch`
+  ([libcupsfilters#249](https://github.com/OpenPrinting/libcupsfilters/pull/249),
+  the CUPS test page failing with "universal filter failed";
+  see projectbluefin/dakota#1707). `libcupsfilters-probe` fails the build
+  when the base's version differs from `LIBCUPSFILTERS_VERSION`. Built
+  `--without-jpegxl` because the builder's libjxl (0.11) is older than the
+  base's (0.12), so JPEG XL input images are not converted by the image
+  filters. Drop the stage once the base carries both fixes.
+- **FUSE 2 library for AppImages** — the base ships only FUSE 3
+  (`libfuse3`, `fusermount3`, with `fusermount` linked to it), so
+  AppImages built with the classic type-2 runtime, which `dlopen()`
+  `libfuse.so.2`, fail with "dlopen(): error loading libfuse.so.2".
+  `libfuse.so.2` (2.9.9) is copied from Fedora's `fuse-libs`; it links
+  only libc and mounts through `/usr/bin/fusermount`, so the base's
+  setuid `fusermount3` stays the only mount helper (Fedora's FUSE 2
+  `fusermount` is not shipped). AppImages built with the newer static
+  runtime need only `fusermount` and already worked. The final stage
+  fails the build if the library stops resolving or `fusermount` stops
+  pointing at the setuid `fusermount3`.
+- **fish as the default login shell, with bash kept** — both come from
+  the Dakota base. New accounts get fish through `/etc/default/useradd`;
+  existing ones are switched once per machine. See ["Default
+  shell"](#default-shell).
 
 Like the upstream project, this repo builds two variants from the same
 `Containerfile`, published under three tags each — the same
@@ -94,6 +158,26 @@ schedules and how `:next` gets triggered.
     (Open Gaming Collective/OGC kernel, Steam, gamescope, etc.),
     mirroring the upstream `dakota-nvidia`/`dakota-nvidia-gaming` split.
 
+### Migrating from `dakota-nvidia-580`
+
+This project used to be called `dakota-nvidia-580`, and its images were
+published as `ghcr.io/lbssousa/dakota-nvidia-580[-gaming]`. Those
+images no longer get updates. To move a machine over:
+
+```bash
+sudo bootc switch ghcr.io/lbssousa/dakota-inspiron-5490:stable
+# or: sudo bootc switch ghcr.io/lbssousa/dakota-inspiron-5490-gaming:stable
+```
+
+- The NVIDIA module signing certificate is unchanged (its CN still reads
+  "dakota-nvidia-580 module signing key"), so the already-enrolled MOK
+  keeps working and nothing needs re-enrolling.
+- The on-disk paths were renamed as well (`/usr/lib/dakota-inspiron-5490`,
+  `/var/lib/dakota-inspiron-5490`, `~/.local/state/dakota-inspiron-5490`),
+  so on the first boot the bash → fish login shell migration runs once
+  more (see ["Default shell"](#default-shell)), and `ujust
+  gnome-pure-toggle` forgets its previous state.
+
 ## Status
 
 Both variants build and publish successfully end-to-end in CI
@@ -117,7 +201,6 @@ been re-confirmed on hardware with a post-fix image.
 
 Two changes since then are also awaiting that same confirmation, and
 they are the first thing to suspect if a fresh image misbehaves:
-
 - The modules are now built with **Fedora's GCC/binutils** rather than a
   from-source toolchain matched to Dakota's kernel. Every check the build
   can make says the two are indistinguishable, but codegen is unobserved
@@ -126,8 +209,16 @@ they are the first thing to suspect if a fresh image misbehaves:
 - `Module.symvers` is now **derived from the image's own binaries**
   instead of produced by compiling the kernel. Validated against
   `System.map` and `depmod`'s `modules.symbols`, with every difference
-  accounted for — see ["Deriving `Module.symvers` instead of compiling
-  the kernel"](#deriving-modulesymvers-instead-of-compiling-the-kernel).
+  accounted for — see ["Deriving `Module.symvers` instead of compiling the
+  kernel"](#deriving-modulesymvers-instead-of-compiling-the-kernel).
+- `nvidia-modprobe` is no longer suppressed, and `/dev/nvidia*` is now
+  created before the display manager starts. This is the change that
+  most plausibly explains a previous image booting to no graphical
+  session, and it too is unobserved on hardware — see
+  ["Why the graphical environment needs
+  `nvidia-modprobe`"](#why-the-graphical-environment-needs-nvidia-modprobe)
+  for the reasoning and for how to confirm it on a real machine.
+
 
 Open items on real hardware, tracked in detail in ["Known
 limitations"](#known-limitations) below:
@@ -138,8 +229,11 @@ limitations"](#known-limitations) below:
   matter (the `goodixtls53xd` SIGFM matcher), not something this
   image-build repo's `Containerfile` controls — it only bundles that
   fork's build output.
-- Secure Boot / module signing for the out-of-tree NVIDIA kmod hasn't
-  been exercised.
+- Module signing (see ["Secure Boot and module
+  signing"](#secure-boot-and-module-signing)) has been checked at build
+  time only: that the modules carry our signature. Whether the kernel
+  takes our MOK and loads them under `lockdown=integrity` hasn't been
+  tried on real hardware yet.
 
 ## Why `/usr/lib/modules/<kver>/build` is missing (and how this repo works around it)
 
@@ -282,8 +376,10 @@ failure mode that makes `conftest.sh` pick the wrong API:
 - A `__kcrctab` section anywhere means `CONFIG_MODVERSIONS=y`, where real
   CRCs matter and cannot be derived. The generator refuses rather than
   emit zeros that would make every module unloadable.
-- Compressed modules (`.ko.xz`/`.ko.zst`) are a hard error too, rather
-  than being skipped.
+- Compressed modules are decompressed in memory and read like any
+  other (`.ko.zst` through Python 3.14's `compression.zstd`, plus
+  `.ko.xz`/`.ko.gz`). Signed Dakota bases ship every module
+  zstd-compressed. Any other `.ko.*` is a hard error, not skipped.
 
 One consequence to know: the assembled tree has no `vmlinux`, so kbuild
 skips BTF generation for modules built against it —
@@ -436,13 +532,13 @@ The same `Containerfile` builds both variants — `dakota-base` resolves
 to whichever image `BASE_IMAGE` points at (standard Dakota by
 default; the gaming base when CI overrides it for the `-gaming` leg —
 see ["CI and automatic updates"](#ci-and-automatic-updates) below).
-Everything downstream (kernel headers, kmod build, libfprint, pam-u2f,
-Epson utility) is derived from that image at build time, so it needs
+Everything downstream (kernel headers, kmod build, libfprint, pam-u2f)
+is derived from that image at build time, so it needs
 no per-variant changes.
 
 ```
-dakota-base (FROM ${BASE_IMAGE}, e.g. ghcr.io/projectbluefin/dakota:stable@sha256:...
-             or ghcr.io/projectbluefin/dakota-gaming:stable@sha256:... for the gaming variant)
+dakota-base (FROM ${BASE_IMAGE}, e.g. ghcr.io/projectbluefin/dakota:testing@sha256:...
+             or ghcr.io/projectbluefin/dakota-gaming:testing@sha256:... for the gaming variant)
   │
   ├─→ kernel-headers            extracts kernel version, its shipped .config,
   │     │                       the authoritative struct module layout from the
@@ -474,6 +570,12 @@ dakota-base (FROM ${BASE_IMAGE}, e.g. ghcr.io/projectbluefin/dakota:stable@sha25
   │                 (scripts/module-abi.py verify), runs nvidia-installer
   │                 --no-kernel-module, and packages the result via a
   │                 filesystem diff (scripts/build-nvidia.sh)
+  │                 │
+  │                 └─→ nvidia-signer   (Fedora, build environment only)
+  │                       signs the .ko files with this repo's module
+  │                       signing key (a build secret) and adds its
+  │                       certificate as DER (scripts/sign-modules.sh —
+  │                       see "Secure Boot and module signing")
   │
   ├─→ libfprint-probe         locates libfprint-2.so's exact libdir
   │     │                     in the Dakota base image
@@ -492,29 +594,54 @@ dakota-base (FROM ${BASE_IMAGE}, e.g. ghcr.io/projectbluefin/dakota:stable@sha25
   │           to -DPAM_DIR=<probed dir> and pamu2fcfg to /usr/bin,
   │           DESTDIR=/out
   │
-  ├─→ epson-builder           (Fedora, build environment only)
-  │         downloads Epson's binary epson-printer-utility RPM and
-  │         unpacks it (no rpm/dnf install) into /out
-  │         (scripts/install-epson-utility.sh)
+  ├─→ openssh-probe           records the base's OpenSSH version
+  │     │
+  │     └─→ openssh-builder   (Fedora, build environment only)
+  │           builds that version + files/openssh-askpass-notify.patch,
+  │           keeping ssh, ssh-agent and ssh-keygen
+  │
+  ├─→ gcr-probe               records the base's gcr version
+  │     │                     (from libgcr-4's file name)
+  │     │
+  │     └─→ gcr-builder       (Fedora, build environment only)
+  │           builds that version + files/gcr-ssh-agent-fido-prompts.patch,
+  │           runs its ssh-agent/askpass tests, keeping only
+  │           gcr-ssh-agent and gcr4-ssh-askpass
+  │
+  ├─→ libcupsfilters-probe    records the base's libcupsfilters version
+  │     │                     (from the installed CHANGES.md)
+  │     │
+  │     └─→ libcupsfilters-builder   (Fedora, build environment only)
+  │           builds that version + files/libcupsfilters-*.patch,
+  │           keeping only libcupsfilters.so.2.0.0
+  │
+  ├─→ libfuse2-builder        (Fedora, not derived from the base)
+  │                           copies libfuse.so.2 out of Fedora's
+  │                           fuse-libs, for AppImages
   │
   └─→ final (FROM dakota-base again)
-        COPY of all four /out trees (libfprint's overwrites the
+        COPY of the /out trees (libfprint's overwrites the
         stock library in place; pam-u2f's adds new files alongside
-        it), nouveau blacklist, p11-kit OpenSC whitelist (see
+        it; openssh's and gcr's overwrite the stock executables),
+        fish as default shell (see "Default shell"),
+        nouveau blacklist, p11-kit OpenSC whitelist (see
         "Making the YubiKey visible to GnuPG at boot"),
-        depmod + ldconfig -r, Epson
-        post-install steps (symlink, systemd enable, /etc/services
-        entry), signing policy (scripts/configure-signing-policy.sh —
+        checks the modules are signed and the base still ships
+        Dakota's shim chain, depmod + ldconfig -r, signing policy (scripts/configure-signing-policy.sh —
         see "Verification"), bootc container lint
 ```
 
-The `kernel-src-builder`, `nvidia-builder`, `libfprint-builder`,
-`pam-u2f-builder` and `epson-builder` stages use Fedora **only as a
+The `kernel-src-builder`, `nvidia-builder`, `nvidia-signer`, `libfprint-builder`,
+`pam-u2f-builder`, `openssh-builder`, `gcr-builder`,
+`libcupsfilters-builder` and `libfuse2-builder` stages use
+Fedora **only as a
 build environment** (it has `dnf`, `gcc`, `meson`, `cmake`,
 `rpm2cpio`...) — nothing from them ends up in the final image except
 what the scripts/build commands explicitly package into `/out`. The
 final image is still plain Dakota (GNOME OS, no RPMs) with these
-payloads layered on top.
+payloads layered on top. The one binary taken from a Fedora package
+as-is rather than built here is `libfuse.so.2` (from `fuse-libs`); no
+RPM metadata comes with it.
 
 ## How the libfprint overwrite works
 
@@ -581,8 +708,31 @@ actually fix:
    makes the screen occasionally come up with no password/fingerprint
    field at all, impossible to unlock without a hard reboot.
 
-Part 2 is very likely a `dbus-broker`/systemd bug in the Dakota (GNOME
-OS) base image itself — not this repo's code, and not fixed here.
+**Revised 2026-11-02:** part 2 is unproven, and its wording was wrong about
+the bus: this system runs `dbus-daemon`, not `dbus-broker`. The cap being
+reached is confirmed, but what fills it may rather be a flood of
+`gdm-session-worker` processes, each holding a root connection. The incident
+of 2026-11-01 happened with `fprintd` already resident, so `--no-timeout` did
+not prevent it, and before any fingerprint had been enrolled, so there was
+nothing for the sensor to verify. The cause is still open.
+
+The image ships `gdm-worker-watchdog.service` to contain these floods, not to
+prevent them. Every 2 seconds it counts the workers and kills the excess, never
+a session leader, whose name and cgroup match the others' but which would take
+the session with it. Leaders come from `/run/systemd/sessions`, since `loginctl`
+would fail just when the bus is exhausted. On 2026-11-02 at 12:01 a flood reached
+116 workers, and an earlier version of the service killed 113. Each worker used
+about 2 connections, so the cap arrives at around 115 workers; the shipped limits
+therefore act on the first reading from 60 workers up. The flood did not recur
+in the 6 locks of the next boot (about 5.5 hours, with suspends, unlocking by
+fingerprint and by password), but the service never had to act there, so these
+limits have not met a real flood, and that boot does not show the cause is gone.
+
+To check on it, `journalctl -u gdm-worker-watchdog` shows the count once it
+passes 6 and every action. Each flood also writes a record to
+`/var/log/gdm-worker-watchdog`, root only, because the GDM journal it copies
+states the password length. `systemctl mask gdm-worker-watchdog` turns it off.
+
 Part 1, though, is one of that leak's most frequent and mechanically
 regular triggers on this hardware (a clockwork timeout every 15
 minutes, all day, regardless of activity), and *is* in scope: the
@@ -615,13 +765,14 @@ existing PAM modules.
 `pam_u2f.so`/`pamu2fcfg` are built directly against Fedora's
 `libfido2-devel` (build-time only — nothing from that dnf install
 lands in `/out`/the final image). At runtime, their only dependency
-not already present in the Dakota base image (confirmed: `libpam.so.0`
-and `libcrypto.so.3` both are) is `libfido2.so.1` itself, which this
-repo deliberately does **not** bake in — see the `PAM_U2F_REPO`/`REF`
-comment in the `Containerfile` and ["Known
-limitations"](#known-limitations) below for why that's left to
-`brew install libfido2`, and why that hasn't been independently
-verified to actually resolve at runtime for a module living in `/usr`.
+are `libpam.so.0`, `libcrypto.so.3` and `libfido2.so.1`, all of which
+the Dakota base already ships in `/usr/lib/x86_64-linux-gnu` (its
+`libfido2` is 1.17.0, the same soname Fedora's `libfido2-devel` links
+against). The final stage checks with `ldd` that `pam_u2f.so`,
+`pamu2fcfg` and `ssh-sk-helper` resolve it there, and that
+`fido2-token` and `60-fido-id.rules` are present, so a base bump that
+drops or renames any of them fails the build instead of producing an
+image whose YubiKey PAM module can't load.
 
 ## Making the YubiKey visible to GnuPG at boot
 
@@ -688,6 +839,103 @@ gpg --card-status        # must still see the card
 (`p11-kit` itself is deliberately left out of `enable-in`, which is
 what makes the first command a meaningful check.)
 
+## Managing the YubiKey: `ujust yubikey-*`
+
+Three interactive recipes manage a YubiKey (or another FIDO2 / OpenPGP
+card security key) for the logged-in user, without privileges except
+where noted (`sudo`, for the PAM and systemd files of `yubikey-u2f`). They are a terminal port of the Omarchy shell overlay in
+[lbssousa/security-key-omarchy](https://github.com/lbssousa/security-key-omarchy),
+with the staged OpenPGP import of
+[lbssousa/omarchy-yubikey](https://github.com/lbssousa/omarchy-yubikey).
+Each one shows the key's state, then a menu (`gum`); an argument runs one
+step directly. The logic lives in `files/yubikey-manage`, installed as
+`/usr/libexec/dakota-inspiron-5490/yubikey-manage`; the recipes in
+`files/60-custom.just` only call it. PINs and passphrases go straight
+to the tool that asks for them (`pamu2fcfg`, gpg's pinentry,
+`ssh-keygen`), never through the script.
+
+```bash
+ujust yubikey-u2f    # status | enable | disable | register | remove | pin-on | pin-off
+ujust yubikey-gpg    # status | import | trust | remove
+ujust yubikey-ssh    # status | import | host | remove
+```
+
+- **`yubikey-u2f`, signing in with the key.** The image ships `pam_u2f`
+  inactive, as upstream does (projectbluefin/dakota#1901 packages it and
+  leaves every PAM stack alone); `enable` turns it on, for everyone on
+  the machine:
+  - `auth sufficient pam_u2f.so cue nouserok` goes into
+    `/etc/pam.d/system-auth`, right after `pam_fprintd` (or right before
+    `pam_unix` without it): fingerprint, then key, then password. sudo,
+    polkit (pkexec, run0 and GNOME's dialogs) and the console login all
+    include `system-auth`, so they all take a touch of a registered key.
+    GDM's login and lock screens don't: `gdm-password` uses
+    `password-auth`. `nouserok` lets anyone with no key file through to
+    the password, so nobody is locked out.
+  - `/etc/systemd/system/polkit-agent-helper@.service.d/yubikey-u2f.conf`
+    opens `polkit-agent-helper@.service`'s sandbox for pam_u2f: hidraw
+    devices, `/dev/urandom` and `/dev/random`, a read-only `$HOME`, and
+    `AF_NETLINK` for libfido2's device lookup. Without it, pam_u2f fails
+    silently in polkit's helper and polkit falls back to the password.
+
+  Both go through `sudo`, each only when missing, with a timestamped
+  backup of `system-auth`. Done in `/etc`, not baked into the image:
+  bootc keeps a locally changed `/etc` file across updates, so a line
+  shipped in the image's `system-auth` would never reach a machine whose
+  copy was already edited, and the sandbox is only opened where someone
+  uses a key. `disable` takes out every `pam_u2f` line sudo and polkit
+  reach (and the `# BEGIN/END yubikey pam_u2f` markers of
+  bluefin-initial-setup's `yubikey-setup-pam`, which wrote the same two
+  things) and the drop-in, and keeps the registered keys.
+
+  It finds the `pam_u2f.so`
+  lines sudo and polkit reach and only registers a key where they read:
+  `~/.config/Yubico/u2f_keys` when the line has no `authfile=`, with
+  the line's `origin=`/`appid=` passed to `pamu2fcfg`. A key already
+  registered is recognised without a touch (`fido2-assert -t up=false`),
+  and the removal menu marks which entry belongs to the key plugged in.
+  `pin-on`/`pin-off` set whether sudo and polkit ask for the key's PIN
+  along with the touch, changing only `pinverification=` and
+  `userpresence=` on those lines, through `sudo`, with a timestamped
+  backup next to the file; `pin-on` is refused for a key with no PIN,
+  which could never sign in. Registering offers `enable` first when
+  sudo and polkit don't use pam_u2f yet, and `enable` offers to
+  register when no key is.
+- **`yubikey-gpg`, the OpenPGP key on the card.** `import` fetches the
+  public key into a private, temporary keyring, from the URL stored on
+  the card (`gpg --card-edit`, `admin`, `url`) or else the keyservers
+  in `~/.gnupg/dirmngr.conf`, and only copies it into your keyring when
+  it holds every key on the card. Reading the card again links the key
+  to it. It then offers to trust it ultimately and to have git sign
+  commits and tags with it. Run again, it updates the key (a new expiry
+  date, new subkeys). `remove` takes it out of the keyring again, and
+  refuses when gpg keeps a secret part of it on disk.
+- **`yubikey-ssh`, resident SSH keys.** `import` runs `ssh-keygen -K`
+  in a private directory under `$XDG_RUNTIME_DIR` and copies complete
+  pairs into `~/.ssh` (0600/0644), never over a file already there.
+  For a key whose application names a git host (`ssh:github.com`,
+  `ssh:login@git.example.org:2222`), it offers
+  `~/.ssh/config.d/<host>.conf` (`IdentityFile`, `IdentitiesOnly yes`,
+  `IdentityAgent none`) and puts `Include config.d/*.conf` at the top
+  of `~/.ssh/config`; it also asks for how many minutes (0 to 1440, 0 by
+  default) to keep an authenticated connection open for later ones to
+  reuse without the PIN or a touch. Host files changed by hand, or not
+  written by the recipe, are left alone. `remove` deletes a copy (the
+  security key keeps the key) and takes it out of its host file.
+
+Not ported from the overlay: making new resident SSH keys and deleting
+them from the security key, both of which `ssh-keygen -O resident` and
+`fido2-token -D` do directly.
+
+`tests/yubikey-manage-test.sh` runs the three recipes inside the built
+image, with the security key stubbed (`fido2-token`, `fido2-assert`,
+`pamu2fcfg`, `ssh-keygen -K`, the card behind `gpg --card-status`) and
+everything else real: gpg imports a key served over HTTP into a
+throwaway keyring, `ssh -G` reads the host file, and `enable`/`disable`
+edit copies of the image's own `sudo`, `polkit-1` and `system-auth` in
+a temporary directory. CI runs it after every build, before the push,
+along with shellcheck.
+
 ## How the NVIDIA userspace libraries are installed
 
 Same `lib`-vs-`lib64` ambiguity as libfprint/pam-u2f above, but it went
@@ -735,6 +983,64 @@ never be loaded by anything on this image, so they'd just be dead
 weight. See ["Known limitations"](#known-limitations) for the
 gaming-variant caveat this implies.
 
+Beyond directory placement flags, Dakota's freedesktop-sdk graphics stack
+requires specific integration steps performed by `build-nvidia.sh`:
+
+- **Preserve system `libglvnd` (`--no-install-libglvnd`)**: Dakota's
+  native `libglvnd` is compiled to dispatch to Mesa under `/usr/lib/x86_64-linux-gnu/GL/`.
+  Installing NVIDIA's generic `libglvnd` bundle would overwrite the system's
+  dispatchers and break Mesa integration.
+- **EGL vendor configuration (`10_nvidia.json`)**: Dakota's `libEGL.so.1`
+  scans `/etc/glvnd/egl_vendor.d` and `/usr/lib/x86_64-linux-gnu/GL/glvnd/egl_vendor.d`,
+  never `/usr/share/glvnd/egl_vendor.d` (where `nvidia-installer` puts it).
+  `build-nvidia.sh` installs `10_nvidia.json` into `/etc/glvnd/egl_vendor.d/`
+  so `libglvnd` can discover the NVIDIA driver. Same placement, and same
+  reason, as `projectbluefin/dakota`'s `nvidia-drivers.bst` — which
+  carries an `Upstream-Status: not-submitted` marker, because
+  freedesktop-sdk compiles its `libglvnd` with `datadir=${libdir}/GL` and
+  so will never search `/usr/share`. See the caveat in
+  [Why the graphical environment needs `nvidia-modprobe`](#why-the-graphical-environment-needs-nvidia-modprobe)
+  for what breaks when this file is present but the driver can't work.
+- **GBM backend placement (`nvidia-drm_gbm.so`)**: Mesa's `libgbm.so.1`
+  has its backend directory compiled in — `/usr/lib/x86_64-linux-gnu/GL/lib/gbm`,
+  a symlink to `../default/lib/gbm`. `build-nvidia.sh` reads the
+  `GBM_BACKEND_LIB_SYMLINK` rows out of the payload's `.manifest` and
+  links them into `/usr/lib/x86_64-linux-gnu/GL/default/lib/gbm/`, which
+  is the same directory by another name. This makes the backend visible to
+  `libgbm` without shadowing Mesa's `dri_gbm.so` on hybrid systems
+  (Intel + NVIDIA).
+
+  Two things worth knowing about this one. It used to use `ln -srf`,
+  where `-r` is `--relative`, not "recursive" — that silently rewrote the
+  target into a chain of `../../..` that happened to resolve back to the
+  same file and would break the moment anything moved; it's `ln -sfn`
+  against an absolute path now. And `ldconfig` cannot paper over a
+  missing entry: it only caches files whose name starts with `lib`, so
+  `dri_gbm.so` and `nvidia-drm_gbm.so` never appear in `/etc/ld.so.cache`
+  regardless of `/etc/ld.so.conf.d`. (Both facts verified against the
+  base image's own binaries rather than assumed.)
+- **EGL external platforms (`10_nvidia_wayland.json`, `15_nvidia_gbm.json`)**:
+  left where `nvidia-installer` puts them, in
+  `/usr/share/egl/egl_external_platform.d/`. `build-nvidia.sh` used to
+  mirror them into `/etc/egl/egl_external_platform.d/` and
+  `GL/default/egl/egl_external_platform.d/`; both copies were inert,
+  because this base image's `libEGL.so.1.1.0` contains no
+  external-platform search path at all (same `strings` check as above).
+  They're still asserted on, so a future payload that stops shipping them
+  fails the build rather than regressing silently.
+- **Vulkan ICD**: `/usr/share/vulkan/icd.d/nvidia_icd.json` only.
+  `build-nvidia.sh` used to also copy it into `/etc/vulkan/icd.d/`,
+  which is not "extra safety" — the Vulkan loader scans
+  `/etc/vulkan/icd.d` and `/usr/share/vulkan/icd.d` independently, so a
+  duplicate registers the same physical GPU twice. (For the same class of
+  collision, Bazzite's `build_files/install-nvidia` deletes
+  `/usr/share/vulkan/icd.d/nouveau_icd.*.json`.)
+- **Suspend/hibernate units**: `nvidia-installer` ships
+  `systemd/system/nvidia-{suspend,resume,hibernate,suspend-then-hibernate}.service`,
+  `systemd/nvidia-sleep.sh` and `systemd/system-sleep/nvidia` in the
+  payload but does not install them, so `build-nvidia.sh` does. They're
+  load-bearing, not cosmetic — see below.
+
 Separately, `build-nvidia.sh`'s file-diff (still filesystem-diff
 based, not a hardcoded manifest — see the script's own header comment)
 used to run `find / -xdev -type f`, which matches only regular files —
@@ -749,44 +1055,328 @@ somewhere that command actually scans, and doesn't cover
 non-SONAME symlinks the installer creates (e.g. its own
 `/usr/lib/libGL.so.1` compatibility shim) either way.
 
-## Optional: reverting Bluefin's GNOME desktop tweaks
+That diff also used to write its three list files to `/tmp/`, which made
+them self-referential: `find / -xdev` sees `/tmp` too, so `after.list`
+listed itself (the shell creates it via the redirect before `find` runs)
+while `before.list` did not, `comm -13` classified it as a new file, and
+the image shipped a stray `/tmp/after.list`. They live in the script's
+`mktemp -d` workdir now.
 
-Bluefin (which Dakota is built on) bakes a set of desktop defaults into
-`/usr/share/glib-2.0/schemas/zz0-bluefin-modifications.gschema.override`
-(plus a second file, `zz3-bluefin-unsupported-stuff.gschema.override`,
-that re-lists `enabled-extensions` with a few more entries). These are
-GSettings *default-value* overrides — compiled into `gschemas.compiled`
-at build time — not hardcoded behavior, and not a per-user dconf
-setting, so a user can still change any of them individually with
-`gnome-tweaks`/`dconf-editor`; this only changes what a fresh account
-starts with.
+`build-nvidia.sh` additionally fails the build if any installed NVIDIA
+ELF has an NVIDIA-internal `DT_NEEDED` (`libnvidia-*`, `libcuda.so*`,
+`libnvcuvid.so*`, `libnvoptix.so*`) that isn't present in the library
+directory. Every one of those is `dlopen`'d by bare soname, so a library
+a newly split-out module depends on but the installer's manifest
+selection didn't ship fails only at run time, inside a compositor, as an
+unexplained EGL init error. Same check `projectbluefin/dakota` runs.
 
-This repo turns that reversion **on by default** (pass
-`--build-arg DISABLE_BLUEFIN_GNOME_TWEAKS=false` to keep Bluefin's own
-desktop defaults instead). When enabled, the `final` stage adds one
-more override file,
-`zz9-dakota-inspiron-5490-gnome-tweaks.gschema.override` — named to sort
-after Bluefin's own `zz0`/`zz3` files, since `glib-compile-schemas`
-resolves same-key collisions in filename order — and reruns
-`glib-compile-schemas` (already shipped in the Dakota base image, so no
-extra build stage is needed). It reverts:
+## Why the graphical environment needs `nvidia-modprobe`
 
-- **Window titlebar buttons** — Bluefin sets
-  `org.gnome.desktop.wm.preferences` `button-layout` to
-  `:minimize,maximize,close`; this reverts it to `:close` (close button
-  only, no minimize/maximize).
-- **Hot corners** — Bluefin sets `org.gnome.desktop.interface`
-  `enable-hot-corners` to `false`; this reverts it to `true`.
-- **Blur my Shell** (`blur-my-shell@aunetx`) and **Dash to Dock**
-  (`dash-to-dock@micxgx.gmail.com`) — force-disabled via
-  `org.gnome.shell` `disabled-extensions`, which
-  `org.gnome.shell.gschema.xml` documents as taking precedence over
-  `enabled-extensions`. This was chosen over editing
-  `enabled-extensions` directly because that list is defined in two
-  separate Bluefin files and changes over time; overriding
-  `disabled-extensions` instead only names the two extensions this
-  toggle cares about, regardless of what else Bluefin enables by
-  default.
+This is the part that took the longest to get right, and the part whose
+absence made an earlier image of this repo boot to no graphical session
+at all. It's worth writing down because the failure is very
+counter-intuitive on a hybrid laptop.
+
+**NVIDIA's kernel modules do not create their own device nodes.** Per
+NVIDIA's own `README/appendices/DeviceNodes.html`, `/dev/nvidiactl` and
+`/dev/nvidia0..N` "must exist" for anything to talk to the driver, and
+they are normally created by either the X driver (running inside a setuid
+root X server) or by calling the setuid-root `nvidia-modprobe` utility —
+the same document says explicitly that a compositor such as
+`gnome-shell`, running as a normal user inside Wayland, is *not* in that
+list. Where a distribution packages the driver as RPMs, it ships
+`nvidia-modprobe` plus a rule that calls it as root from udev; where it
+doesn't, it has to provide an equivalent by hand.
+
+This repo previously passed `--no-nvidia-modprobe`, on the reasoning —
+recorded in this file until recently — that module loading and parameters
+were "handled cleanly via `/usr/lib/modprobe.d/nvidia-blacklist-nouveau.conf`
+and `/usr/lib/bootc/kargs.d/*.toml`". That reasoning was wrong, and worth
+dissecting because both of those files are genuinely load-bearing for
+something else:
+
+- `nvidia-blacklist-nouveau.conf` stops nouveau from claiming the
+  discrete GPU. It has nothing to do with creating device nodes.
+- the kargs stop nouveau (and `simpledrm`) from claiming the GPU inside
+  the initramfs. The kernel's `unknown_bootoption()` path is what
+  turns `nvidia-drm.modeset=1` into a `request_module()` call, so the
+  modules *do* get loaded — which is exactly why the symptom is so
+  confusing — but no user-space component ever runs.
+
+So the modules load, `nvidia-drm.ko` registers a second `/dev/dri/card*`
+with KMS enabled, and nothing ever creates `/dev/nvidiactl`.
+
+**Why that takes down the desktop when the Intel GPU is primary.** The
+naive reading is "no `/dev/nvidia*` breaks NVIDIA, the desktop renders on
+Intel, so it should be fine." It isn't, because of `10_nvidia.json`:
+that file exists precisely so hybrid systems work — it makes `libglvnd`
+load `libEGL_nvidia.so.0` alongside Mesa's `libEGL_mesa.so.0`. So
+`libEGL_nvidia.so.0` gets `dlopen`'d in *every* session, including the
+Intel-rendered one, and then cannot open `/dev/nvidiactl`. A registered
+EGL vendor that can't initialise is what turns into the NULL
+`cogl_renderer` segfault in `gnome-shell` described above. In other
+words, the fix for "libglvnd doesn't know about the NVIDIA driver" and
+the cause of "libglvnd can't use the NVIDIA driver" were pointing at the
+same file, and only removing `--no-nvidia-modprobe` makes the first one
+true without causing the second.
+
+The reference implementations all avoid this by never separating the two:
+
+- **Bazzite / Bluefin / BlueBuild** install
+  `negativo17/nvidia-kmod-common`, whose `60-nvidia.rules` is
+  `ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x030000|0x030200", RUN+="/usr/bin/nvidia-modprobe -u -c 0"`
+  — triggered on the PCI device appearing, not on a display server
+  starting, with a comment that spells out the intent ("cover the
+  Wayland/EGLStream and compute case without a started display"). They
+  also flip dracut's `omit_drivers` to `force_drivers` and prepend the
+  iGPU, "else chromium web browsers fail to use hardware acceleration".
+- **`projectbluefin/dakota`** installs `nvidia-modprobe` at mode `0755`
+  (deliberately *not* setuid, with the comment "no unprivileged process
+  needs it") and drives it from a `Type=oneshot` unit,
+  `nvidia-device-nodes.service`, ordered `After=systemd-modules-load.service
+  Before=display-manager.service`.
+
+This repo now does the same thing, using Dakota's mechanism and
+Fedora's rule, because they cover complementary cases:
+
+- [`files/nvidia-device-nodes.service`](files/nvidia-device-nodes.service)
+  → `/usr/lib/systemd/system/nvidia-device-nodes.service`. The
+  load-bearing one: ordered before GDM, so the nodes exist before the
+  greeter's first EGL init. One `nvidia-modprobe -c N` per entry in
+  `/proc/driver/nvidia/gpus` (so multi-GPU boards work), then
+  `-u -c 0` for the UVM nodes, then `-m`, then a bounded 10-second wait
+  for `nvidia-smi -L` — `nvidia-modprobe` returning success only means
+  the nodes exist, and the greeter's EGL init otherwise races the
+  resource manager's GSP boot.
+- [`files/60-nvidia.rules`](files/60-nvidia.rules) →
+  `/usr/lib/udev/rules.d/60-nvidia.rules`. Ported from the RPM above, for
+  the case the systemd unit can't cover: an unprivileged (rootless)
+  container asking for the GPU has no privilege to `mknod`, and
+  `nvidia.ko` never creates the nodes for it.
+- The `Containerfile` enables all five units with symlinks under
+  `/usr/lib/systemd/system` — see
+  ["Why the enablement is a symlink and not a preset"](#why-the-enablement-is-a-symlink-and-not-a-preset).
+
+`build-nvidia.sh` now hard-fails if `nvidia-modprobe` is missing from the
+installer's output, and strips the setuid bit if it's set.
+
+### Why the enablement is a symlink and not a preset
+
+A systemd preset is, on this image, inert — and when it is inert the
+machine boots to **no graphical session at all**, which is how this was
+found.
+
+Presets are applied at boot by `global-preset-all.service` (the systemd
+257+ name for what used to be `systemd-preset-all.service`; it runs
+`systemctl --global preset-all`). That unit carries
+`ConditionFirstBoot=yes`, and per `machine-id(5)` "First Boot Semantics" a
+boot is **not** a first boot when `/etc/machine-id` already holds a valid
+machine-id. In a bootc/composefs deployment it does: systemd writes the
+ID it generated straight into the image's `/etc` instead of overmounting a
+tmpfs over the file, so by the time conditions are evaluated the ID is
+already valid. The tell is
+`systemd-machine-id-commit.service ... skipped, unmet condition check
+ConditionPathIsMountPoint=/etc/machine-id` — the commit unit exists to
+write a *transient* ID to disk and is skipped precisely when there was no
+overmount. So `ConditionFirstBoot` evaluates false,
+`global-preset-all.service` is skipped, and **all five** units
+stay `disabled`.
+
+The consequence chain, confirmed on a live boot of this image:
+
+```
+nvidia-device-nodes.service  disabled; preset: enabled   (never ran — no journal entries)
+/dev/nvidiactl, /dev/nvidia0                             missing
+/dev/nvidia-uvm, /dev/nvidia-uvm-tools                  present
+gnome-shell    SIGSEGV in cogl_renderer_is_hardware_accelerated
+               <- create_render_device <- add_drm_device <- meta_backend_native_init_basic
+gdm            "GdmLocalDisplayFactory: maximum number of display failures reached. Giving up."
+```
+
+Two details make this one expensive to debug. First,
+`/dev/nvidia-uvm*` *does* exist — the `nvidia_uvm` module registers its
+own device, so udev creates those nodes — which looks like the NVIDIA
+device plumbing is healthy. It is only the nodes `nvidia.ko` does *not*
+create that are missing. Second, `gdm.service` stays **active** while
+having no session, so `systemctl --failed` is empty and
+`systemctl status gdm` reports success; the greeter just silently never
+comes up.
+
+The fix is to stop depending on first-boot detection: the `Containerfile`
+ships the enablement as symlinks in `/usr/lib/systemd/system`, which is a
+unit search path and part of the immutable `/usr`, so they apply on every
+boot and survive `bootc switch`. Each link mirrors the unit's `[Install]`
+section: `nvidia-device-nodes.service` goes in `multi-user.target.wants`,
+but the sleep units go in `systemd-suspend.service.wants`,
+`systemd-hibernate.service.wants` and
+`systemd-suspend-then-hibernate.service.wants` — linking them into
+`multi-user.target` would run `nvidia-sleep.sh` at boot.
+
+To bring an already-deployed machine back without rebuilding:
+
+```bash
+sudo systemctl enable --now nvidia-device-nodes.service
+sudo systemctl restart gdm
+ls /dev/nvidia*   # expect nvidiactl, nvidia0, nvidia-uvm, nvidia-uvm-tools
+```
+
+### Module load order and suspend/resume
+
+Two smaller pieces that the RPM-based images also get and this repo was
+missing:
+
+- [`files/nvidia-modules-load.conf`](files/nvidia-modules-load.conf) →
+  `/usr/lib/modules-load.d/nvidia.conf`, loading `nvidia`,
+  `nvidia-modeset`, `nvidia-drm`, `nvidia-uvm` explicitly and in order.
+  Relying on the karg-triggered `request_module()` path instead leaves
+  the order up to `nvidia-drm.ko`'s `depends=` list, and never loads
+  `nvidia-uvm` at all — so `/dev/nvidia-uvm` doesn't appear and CUDA is
+  dead even when the display works.
+- [`files/nvidia-driver-params.conf`](files/nvidia-driver-params.conf) →
+  `/usr/lib/modprobe.d/nvidia.conf`, same content the RPM ships.
+  `NVreg_PreserveVideoMemoryAllocations=1` is what makes
+  `files/nvidia-sleep.sh` (installed by `build-nvidia.sh` along with
+  the four units and the `system-sleep/nvidia` hook) able to do anything:
+  without it `/proc/driver/nvidia/suspend` never exists, GPU context is
+  lost on resume, and the driver vetoes kernel PM outright
+  (`nv_pmops_suspend` returns `-5`) so the machine can't sleep at all.
+  `NVreg_TemporaryFilePath=/var/tmp` matters because the default `/tmp`
+  is tmpfs on this image, which would page the GPU's whole VRAM into RAM
+  on every suspend.
+
+
+## Optional: switching between pure GNOME and Bluefin's desktop
+
+Bluefin (which Dakota is built on) bakes its desktop defaults into
+`/usr/share/glib-2.0/schemas/zz*-bluefin-*.gschema.override` — GSettings
+*default-value* overrides compiled into the system `gschemas.compiled`.
+The image itself ships them untouched; instead it adds a `ujust` recipe
+(`files/60-custom.just`) that switches **per user**, through dconf:
+
+```bash
+ujust gnome-pure-toggle           # flip the current state
+ujust gnome-pure-toggle pure      # stock GNOME defaults
+ujust gnome-pure-toggle bluefin   # back to Bluefin's defaults
+```
+
+- `pure` writes, for every key Bluefin's override files set, the stock
+  default (read from a scratch schema cache compiled without any
+  override) into the user's dconf.
+- `bluefin` resets those keys so Bluefin's defaults show through again.
+- Wallpapers (`org.gnome.desktop.background`/`screensaver`) are never
+  touched. Relocatable schemas (Ptyxis profiles, custom keybindings) are
+  skipped.
+- Both directions overwrite the user's own values for those keys.
+
+## Default shell
+
+fish is every regular account's login shell; bash stays installed and
+both are listed in `/etc/shells`, so `chsh -s /usr/bin/bash` switches
+back at any time.
+
+- **New accounts** — `/etc/default/useradd` (`files/useradd-defaults`)
+  sets `SHELL=/usr/bin/fish`. AccountsService, which gnome-initial-setup
+  and GNOME Settings go through, runs `useradd` without `-s`, so this
+  covers them. The build fails if `useradd -D` doesn't report it.
+- **Existing accounts** — `fish-default-shell-migrate.service` runs
+  once per machine, before user sessions start. It moves every account
+  with UID 1000–59999 still on `/bin/bash` or `/usr/bin/bash` to fish,
+  then writes `/var/lib/dakota-inspiron-5490/fish-default-shell-migrated`.
+  Because of that marker, someone who later goes back to bash with
+  `chsh` stays on bash. Delete the marker to run it again.
+- **Environment** — Homebrew's fish hook ships in the base
+  (`/usr/share/fish/vendor_conf.d/ublue-brew.fish`, which the build
+  checks for), so `brew` is on PATH in fish as in bash.
+- **`caffeinate`** — the base defines it (keep the machine awake, like
+  macOS) only in `/etc/profile.d/caffeinate.sh`, which fish doesn't
+  read. The image adds the same function for fish in
+  `/usr/share/fish/vendor_functions.d/caffeinate.fish`.
+- **`ujust bluefin-cli`** works the same in fish as in bash: Dakota's
+  `ublue-bling` picks `bling.fish` when `$SHELL` is fish, which gives the
+  same aliases as `bling.sh` (as abbreviations) and the same
+  direnv/starship/zoxide/mise hooks; fish's own `open` function stands in
+  for bling.sh's `open` alias. One fix is applied in place: `ublue-bling`
+  appends to `~/.config/fish/config.fish` without creating
+  `~/.config/fish/`, so it failed for anyone whose fish had never run.
+  The image adds the missing `mkdir -p`, and the build fails if upstream
+  changes the script so that this edit no longer applies.
+
+## Secure Boot and module signing
+
+Since [projectbluefin/dakota#1781](https://github.com/projectbluefin/dakota/pull/1781)
+(October 2026) upstream publishes signed images. They ship Fedora's
+Microsoft-signed shim, systemd-boot and the kernel signed with Dakota's
+key, and a kernel that has that key built in and enforces module
+signatures. They also boot with **`lockdown=integrity`** (from
+`/usr/lib/bootc/kargs.d/20-lockdown.toml`) **whether or not Secure Boot
+is on**. In integrity mode the kernel refuses every module it can't
+verify. Upstream's own NVIDIA modules are signed with Dakota's key in
+its CI. Ours are built here, and Dakota's private key never leaves
+upstream's CI, so the NVIDIA 580 modules need a key of their own that
+the kernel trusts:
+
+- **Signing at build time.** The `nvidia-signer` stage signs every
+  `.ko` with this repo's key (`sign-file sha512`, the only hash Dakota's
+  kernel accepts). It uses `scripts/sign-file` from the reconstructed
+  kernel tree. It's a separate stage so the slow driver build stays
+  cached. The private key is a BuildKit secret (`--secret
+  id=module_signing_key,...`), mounted only for that `RUN` and never
+  written to a layer. In CI it comes from the `MODULE_SIGNING_KEY`
+  repository secret. Without it the build fails, except on pull requests
+  that can't see secrets (forks), which build unsigned only to validate
+  and never push. The final stage checks that every `nvidia*.ko` names
+  our certificate as its signer.
+- **Trust at boot.** The certificate
+  (`files/secure-boot/module-signing.crt`, shipped as
+  `/usr/lib/dakota-inspiron-5490/secure-boot/module-signing.der`) has to be
+  enrolled as a **MOK**. Shim passes enrolled MOKs to the kernel's
+  `.machine` keyring (`CONFIG_INTEGRITY_MACHINE_KEYRING`, enabled in
+  Dakota's kernel), which module verification trusts. This only works
+  when the machine boots **through shim**, so the chain that
+  `dakota-secure-boot` installs is needed even with Secure Boot off.
+- **Enrolling: `ujust enroll-nvidia-secure-boot-key`.** It first runs
+  Dakota's own `dakota-secure-boot enroll` (the same thing as
+  `ujust enroll-secure-boot-key`: shim chain on the ESP, firmware boot
+  entry, Dakota's key queued, TPM disk unlock kept working), then queues
+  our key with the same password. On the next boot a single MokManager
+  visit enrolls both keys: **Enroll MOK → Continue → Yes → password
+  `dakota` → Reboot**. After that, turning Secure Boot on in the
+  firmware is optional for the NVIDIA modules.
+  `ujust nvidia-secure-boot-status` shows whether the key is enrolled,
+  whether the kernel loaded it, and whether `nvidia` is loaded.
+- **Easy Anti-Cheat.** `ujust check-anticheat` reports our key under
+  "Only well-known Machine Owner Keys" as not well-known. That's the
+  price of a custom kmod: EAC's list only has distribution keys.
+
+### First boot after moving to a signed base
+
+Until the key is enrolled, the NVIDIA modules don't load. Because
+`nvidia-kargs.toml` disables simpledrm, the screen can stay **black**,
+TTYs included. So the first time a machine moves to an image built on
+a signed base (from an older build of this image, including one
+published as `dakota-nvidia-580`, or from stock Dakota):
+
+1. Boot it. If the screen comes up (or over SSH), run
+   `ujust enroll-nvidia-secure-boot-key` and reboot into MokManager.
+2. If the screen stays black, reboot and pick the previous deployment
+   in the systemd-boot menu. There, edit the new deployment's entry in
+   `/boot/loader/entries/` (the `options` line, as `ujust kargs`
+   explains) and remove `lockdown=integrity`. Boot the new deployment:
+   unsigned-module checks are no longer enforced and nvidia loads. Run
+   step 1. The removal only lasts for that deployment, since the next
+   `bootc upgrade` writes the karg back, and by then the key is
+   enrolled.
+
+### Rotating the key
+
+`scripts/module-signing-keygen.sh <private-key-path>` creates a new
+pair. It writes the certificate to `files/secure-boot/module-signing.crt`
+and refuses to overwrite one. Put the key in the secret with `gh secret
+set MODULE_SIGNING_KEY < <private-key-path>` and keep an offline backup.
+Losing the key means every machine has to enroll a new one. A leaked
+key lets anyone build modules those machines will load (`mokutil
+--delete` the old certificate after rotating). A machine must enroll
+the new certificate **before** it boots an image signed with it.
 
 ## Why downstream instead of forking BuildStream
 
@@ -805,8 +1395,7 @@ a `Containerfile` that starts `FROM` the already-published image and
 only compiles what actually needs compiling (the out-of-tree kmod, the
 libfprint fork, and Yubico's pam-u2f) against a kernel tree it
 reconstructs itself from upstream source + the image's own shipped
-`.config` (see above) — plus unpacking Epson's binary
-`epson-printer-utility` RPM, which needs no compilation at all.
+`.config` (see above).
 
 ## Known limitations
 
@@ -980,17 +1569,16 @@ reconstructs itself from upstream source + the image's own shipped
   unlikely to affect the reconstructed headers/scripts/objtool this
   repo actually needs — but this is a deliberate fidelity gap, not a
   verified equivalence.
-- **Gaming variant: `CONFIG_MODULE_SIG_ALL=y`** (standard variant has
-  `CONFIG_MODULE_SIG` unset). If the real machine has Secure Boot
-  enabled and kernel lockdown active, this makes it *more* likely an
-  unsigned out-of-tree module gets rejected at load time on `-gaming`
-  specifically, on top of the general Secure Boot risk below.
-- **Secure Boot / module signing** — Dakota uses a UKI
-  (`systemd-boot` + unified kernel image). An unsigned out-of-tree
-  module can be rejected at boot under kernel lockdown with Secure
-  Boot enabled. If `modprobe nvidia` fails silently on first boot,
-  start here (disable Secure Boot, or set up MOK enrollment + module
-  signing in the build). Not tested in this repo yet.
+- **Module signing / lockdown, untested on hardware.** Both variants
+  now boot with `CONFIG_MODULE_SIG` and `lockdown=integrity`, and the
+  modules are signed with our own key (see ["Secure Boot and module
+  signing"](#secure-boot-and-module-signing)). The build proves the
+  signature is there. It doesn't prove the kernel trusts the MOK: that
+  needs shim to export `MokListTrustedRT`, which shim ≥ 15.6 does by
+  default (`sudo mokutil --trust-mok` otherwise). Shim also has to pass
+  MokList on when Secure Boot is off. If `nvidia` doesn't load, run
+  `ujust nvidia-secure-boot-status` and
+  `journalctl -k -b | grep -i -e 'X.509' -e lockdown -e nvidia`.
 - **nouveau blacklist alone is not enough** —
   `files/nvidia-blacklist-nouveau.conf` doesn't stop nouveau from
   claiming the GPU, since it binds the PCI device during the
@@ -1021,8 +1609,8 @@ reconstructs itself from upstream source + the image's own shipped
   itself (the `goodixtls53xd` SIGFM matcher) — this image-build repo
   only bundles that fork's build output, so it can't fix this on its
   own; track/fix it in that repo instead.
-- **System-bus D-Bus connection leak on activation timeout (not this
-  repo's bug, not fixed here)** — see ["Lock screen occasionally shows
+- **Root's system-bus connections running out (cause not established, not
+  fixed here)** — see ["Lock screen occasionally shows
   no password/fingerprint prompt"](#lock-screen-occasionally-shows-no-passwordfingerprint-prompt).
   `files/fprintd-no-timeout.conf` removes fingerprint re-arm as one
   trigger, but any other D-Bus service-activation timeout (observed
@@ -1033,7 +1621,9 @@ reconstructs itself from upstream source + the image's own shipped
   way, `busctl list --system | wc -l` climbing well past normal and
   `journalctl` showing `"maximum number of active connections for
   UID 0"` confirms it — the only known full recovery once hit is a
-  reboot.
+  reboot. `gdm-worker-watchdog.service` keeps `gdm-session-worker` floods
+  from getting there, but connections held by anything else are out of its
+  reach.
 - **`nvidia-installer` flags** — they change between branches, so
   they are re-validated against `--help`/`--advanced-options` on every
   `NVIDIA_VERSION` change. All nineteen currently passed were confirmed
@@ -1049,14 +1639,6 @@ reconstructs itself from upstream source + the image's own shipped
   userspace libraries are
   installed"](#how-the-nvidia-userspace-libraries-are-installed).
 - **libfprint overwrite ABI assumption** — see the section above.
-- **pam-u2f's runtime dependency on a Homebrew-provided `libfido2` is
-  unverified** — see ["How pam-u2f is
-  installed"](#how-pam-u2f-is-installed). This image's base ships no
-  `linuxbrew` entry in `/etc/ld.so.conf.d` out of the box (checked
-  directly), so whether `pam_u2f.so`/`pamu2fcfg` can actually resolve
-  `libfido2.so.1` at runtime depends entirely on how Homebrew itself
-  gets installed/registered on the running host. Re-verify with `ldd`
-  against the real host before relying on this for login/`sudo`.
 - **PKCS#11 smartcard login in GUI programs is switched off** — the
   `enable-in` whitelist described in ["Making the YubiKey visible to
   GnuPG at boot"](#making-the-yubikey-visible-to-gnupg-at-boot) keeps
@@ -1067,15 +1649,20 @@ reconstructs itself from upstream source + the image's own shipped
   in `files/opensc-p11-kit.module`. Deliberate: the YubiKey on this
   machine is used for the OpenPGP card (via `scdaemon`) and FIDO2/U2F
   (via `pam_u2f`/`libfido2`), neither of which goes through PKCS#11.
+- **GCR's ssh-agent still advertises every `~/.ssh/*.pub`** whose
+  private key file exists, as if it were already loaded, and loads it
+  with `ssh-add` on the first signing request. A failed load leaves
+  that key refused for the session
+  ([gnome-keyring#193](https://gitlab.gnome.org/GNOME/gnome-keyring/-/issues/193),
+  same code in gcr). The GCR patch doesn't touch this.
+- **The touch prompt's button only hides the prompt**, it doesn't
+  cancel the signature: OpenSSH keeps waiting for the key until it is
+  touched or times out. When a PIN is needed, OpenSSH asks for it first
+  and then waits for the touch without a separate notification (its PIN
+  prompt already says "Enter PIN and confirm user presence").
 - **Actually enabling YubiKey PAM auth (`/etc/pam.d` wiring) is out of
   scope here** — this repo only ensures `pam_u2f.so`/`pamu2fcfg` exist
   in the image; see the pam-u2f bullet near the top of this README.
-- **Epson printing**: `ecbd.service` and the CUPS `rastertoepson`
-  filter's dependencies are expected to resolve cleanly (the GUI
-  utility is no longer shipped at all — see the Epson bullet near the
-  top of this README). Actual print jobs through CUPS
-  (network-discovered printer + real print job) haven't been exercised
-  end-to-end, only the daemon/filter wiring.
 
 ## Local build
 
@@ -1089,23 +1676,29 @@ laptop.
 ```bash
 # 1. Confirm the current digests and paste them into the Containerfile
 #    (the `ARG BASE_IMAGE=...` / `ARG BASE_IMAGE_GAMING=...` lines):
-skopeo inspect docker://ghcr.io/projectbluefin/dakota:stable | jq -r .Digest
-skopeo inspect docker://ghcr.io/projectbluefin/dakota-gaming:stable | jq -r .Digest
+skopeo inspect docker://ghcr.io/projectbluefin/dakota:testing | jq -r .Digest
+skopeo inspect docker://ghcr.io/projectbluefin/dakota-gaming:testing | jq -r .Digest
 
 # 2. Confirm the image still ships the .config kernel-src-builder
 #    needs (see the section above) — for whichever variant(s) you're
 #    about to build:
-./scripts/check-kernel-headers.sh stable dakota
-./scripts/check-kernel-headers.sh stable dakota-gaming
+./scripts/check-kernel-headers.sh testing dakota
+./scripts/check-kernel-headers.sh testing dakota-gaming
 
 # 3. Build the standard variant (uses the Containerfile's BASE_IMAGE
-#    default, no override needed):
-podman build --file Containerfile --tag localhost/dakota-inspiron-5490:dev .
+#    default, no override needed). The NVIDIA modules are signed with
+#    the module signing key (see "Secure Boot and module signing"):
+podman build --file Containerfile \
+  --secret id=module_signing_key,src=/path/to/module-signing.key \
+  --tag localhost/dakota-inspiron-5490:dev .
+#    Without the key, add --build-arg ALLOW_UNSIGNED_MODULES=1 instead:
+#    the build succeeds, but those modules won't load on Dakota.
 
 #    ...or the gaming variant (override BASE_IMAGE with the pinned
 #    BASE_IMAGE_GAMING value from the Containerfile):
 podman build --file Containerfile \
-  --build-arg BASE_IMAGE=ghcr.io/projectbluefin/dakota-gaming:stable@sha256:<digest> \
+  --secret id=module_signing_key,src=/path/to/module-signing.key \
+  --build-arg BASE_IMAGE=ghcr.io/projectbluefin/dakota-gaming:testing@sha256:<digest> \
   --tag localhost/dakota-inspiron-5490-gaming:dev .
 
 # 4. Basic smoke test before installing on any real machine:
@@ -1113,10 +1706,8 @@ podman run --rm localhost/dakota-inspiron-5490:dev modinfo nvidia
 podman run --rm localhost/dakota-inspiron-5490:dev modinfo nvidia-drm
 podman run --rm localhost/dakota-inspiron-5490:dev modinfo nvidia-uvm
 podman run --rm localhost/dakota-inspiron-5490:dev modinfo nvidia-modeset
+podman run --rm localhost/dakota-inspiron-5490:dev modinfo -F signer nvidia
 podman run --rm localhost/dakota-inspiron-5490:dev bootc container lint
-podman run --rm localhost/dakota-inspiron-5490:dev sh -c \
-  'readlink -f /usr/bin/epson-printer-utility && test -x /usr/bin/epson-printer-utility'
-podman run --rm localhost/dakota-inspiron-5490:dev systemctl is-enabled ecbd.service
 
 # The built image contains both the kernel's vmlinux and the modules, so
 # the struct module ABI check can be re-run against the finished image —
@@ -1136,12 +1727,8 @@ To change the driver version: `--build-arg NVIDIA_VERSION=580.xx.xx`
 [nvidia.com/en-us/drivers/unix](https://www.nvidia.com/en-us/drivers/unix/)
 before pinning it).
 
-This image reverts Bluefin's minimize/maximize titlebar buttons, Blur
-my Shell, Dash to Dock and disabled hot corners back to stock GNOME
-behavior **by default**; pass `--build-arg
-DISABLE_BLUEFIN_GNOME_TWEAKS=false` to keep Bluefin's own desktop
-defaults instead — see the `ARG DISABLE_BLUEFIN_GNOME_TWEAKS` comment
-in the `Containerfile` for exactly what it changes and how.
+Bluefin's GNOME customizations are kept by default; see `ujust
+gnome-pure-toggle` above to switch to stock GNOME.
 
 ## Using it on a real Dakota host
 
@@ -1161,11 +1748,13 @@ and `:next` (nightly, upstream GNOME master base) if you want the
 bleeding edge — but expect `:next` to be visibly ahead of `:testing`,
 including on the kernel.
 
-A reboot is required afterwards. Validate `modprobe nvidia`,
+A reboot is required afterwards. The NVIDIA modules only load once
+this image's key is enrolled as a MOK; on a black first boot, see
+["First boot after moving to a signed
+base"](#first-boot-after-moving-to-a-signed-base). Validate `modprobe nvidia`,
 `nvidia-smi`, the fingerprint reader (`fprintd-list $USER`,
-`fprintd-verify`), and the Epson utility (`systemctl status
-ecbd.service`, launching "Epson Printer Utility" from the app grid, or
-`epson-printer-utility` on the command line) before considering the
+`fprintd-verify`) and the login shell (`getent passwd $USER` ends in
+`/usr/bin/fish`) before considering the
 migration done — and keep a way back (`bootc switch` to the original
 `dakota:stable`/`dakota-gaming:stable` image) until you've validated
 it on real hardware.
@@ -1204,7 +1793,9 @@ cosign verify-attestation --key cosign.pub --type spdxjson --insecure-ignore-tlo
 The signing key itself is never committed — CI holds it as the
 `SIGNING_SECRET` (private key) and `COSIGN_PASSWORD` (its passphrase)
 repository secrets, set once with `cosign generate-key-pair` +
-`gh secret set`.
+`gh secret set`. The kernel module signing key is a different key, held
+as `MODULE_SIGNING_KEY` (see ["Secure Boot and module
+signing"](#secure-boot-and-module-signing)).
 
 ## CI and automatic updates
 
@@ -1317,8 +1908,8 @@ split, including the tag names and the clock times (see
     PAT, a GitHub App, or one manual step. See ["Making the watcher's PRs
     trigger CI"](#making-the-watchers-prs-trigger-ci).
 - `renovate.json5` tracks both base-image digests — `BASE_IMAGE`
-  (`ghcr.io/projectbluefin/dakota:stable`) and `BASE_IMAGE_GAMING`
-  (`ghcr.io/projectbluefin/dakota-gaming:stable`) — pinned in the
+  (`ghcr.io/projectbluefin/dakota:testing`) and `BASE_IMAGE_GAMING`
+  (`ghcr.io/projectbluefin/dakota-gaming:testing`) — pinned in the
   `Containerfile`, and opens a **separate** PR per variant when either
   changes upstream — **every bump is a reviewable PR**, not a silent
   rebuild, because a new base image can ship a new kernel and break
@@ -1326,14 +1917,14 @@ split, including the tag names and the clock times (see
   separate because the gaming (OGC) kernel stream updates
   independently of, and sometimes lags, the standard one. The rules are
   additionally split per stream tag, so a `:next` bump never blocks or
-  gets conflated with a `:stable` one — the tag a real machine tracks
+  gets conflated with a `:testing` one — the tag a real machine tracks
   has to be able to move on its own. Renovate
   handles the base images only; the NVIDIA driver has no Renovate
   datasource, which is what the watcher above is for.
 
   One gap worth knowing: Renovate resolves its base branch and this
   config file from the repository's **default** branch, so these rules
-  describe the `main` (`:stable`) pins. The `next` branch's `:next`
+  describe the `main` (`:testing`) pins. The `next` branch's `:next`
   digests are bumped by hand. That's tolerable precisely because
   upstream rebuilds `:next` nightly — the branch is never more than one
   build behind, and a missed bump shows up as a `:next` that's simply

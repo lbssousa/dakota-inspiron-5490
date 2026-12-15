@@ -1,12 +1,16 @@
 # syntax=docker/dockerfile:1.7
 #
-# Custom Dakota image: proprietary NVIDIA driver on the legacy 580.xxx
-# branch (for a GPU generation no longer supported by the official
-# dakota-nvidia / dakota-nvidia-gaming variants, which track the newer
-# branch, ~610.x/615.x as of 2026) + the lbssousa/libfprint fork
-# (Goodix 538d) + Yubico's pam-u2f (YubiKey FIDO2/U2F PAM module +
-# pamu2fcfg) + Epson's epson-printer-utility, baked in via downstream
-# OCI image layering — not via forking the upstream BuildStream build.
+# Custom Dakota image for one specific notebook, the Dell Inspiron 14
+# 5490 (regulatory model P116G): proprietary NVIDIA driver on the legacy
+# 580.xxx branch (its GeForce MX230 is a Pascal GP108M, no longer
+# supported by the official dakota-nvidia / dakota-nvidia-gaming
+# variants, which track the newer branch, ~610.x/615.x as of 2026) +
+# the lbssousa/libfprint fork (for its Goodix 538d fingerprint reader)
+# + Yubico's pam-u2f (YubiKey FIDO2/U2F PAM module +
+# pamu2fcfg) + OpenSSH and GCR's ssh-agent patched for security key
+# (FIDO) PIN/touch prompts + fish as the default login shell, baked in
+# via downstream OCI image layering — not via forking the upstream
+# BuildStream build.
 # See README.md for the full reasoning (why downstream instead of a
 # BuildStream fork) and known limitations.
 #
@@ -35,52 +39,57 @@
 # list the notebook's Pascal MX230 as current) is not: the kernel-7.x
 # workarounds in scripts/build-nvidia.sh would need re-deriving. The
 # watcher therefore reports a newer branch without ever proposing it.
-ARG NVIDIA_VERSION=580.178.04
+ARG NVIDIA_VERSION=580.196.11
 ARG LIBFPRINT_REPO=https://github.com/lbssousa/libfprint.git
 # Pinned to a tag, not a branch: a tag is an immutable, reviewed
 # release point, so bumping this value is a deliberate, visible change.
 # Check https://github.com/lbssousa/libfprint/tags for newer releases
 # before bumping.
-ARG LIBFPRINT_REF=v1.94.10-goodix538d.2
+ARG LIBFPRINT_REF=v1.94.100-goodix538d.2
 # pam-u2f (upstream Yubico, not a fork): provides pam_u2f.so + pamu2fcfg,
 # the PAM module and enrollment CLI needed to use a YubiKey for FIDO2/U2F
 # PAM authentication — neither can come from Homebrew, since PAM modules
 # must live in the system's PAM module directory to be loadable by
 # gdm/sudo/su at all (a module under /home/linuxbrew is not on that
-# path). Its own runtime dependency, libfido2, IS left to `brew install
-# libfido2`, matching what lbssousa/bluefin-initial-setup
-# (playbooks/yubikey.yml) already documents/assumes for Fedora Dakota
-# hosts — not independently verified here that ldconfig actually
-# resolves the Homebrew-provided libfido2.so for a module living in
-# /usr on THIS image; this repo's base image ships no linuxbrew
-# ld.so.conf.d entry out of the box (checked directly), so that must
-# come from whatever installs Homebrew on the running host. Re-verify
-# before relying on this at login/sudo time.
+# path). Its runtime dependency, libfido2 (with libcbor, the fido2-*
+# tools and systemd's 60-fido-id.rules for hidraw access), already
+# ships in the Dakota base under /usr/lib/x86_64-linux-gnu, so no
+# Homebrew copy is needed; the final stage fails the build if
+# pam_u2f.so/pamu2fcfg stop resolving it there.
 ARG PAM_U2F_REPO=https://github.com/Yubico/pam-u2f.git
 ARG PAM_U2F_REF=pam_u2f-1.4.0
 
-# On by default: revert three of Bluefin's default GNOME customizations
-# back to stock GNOME behavior (set to "false" to keep Bluefin's own
-# desktop defaults instead). Bluefin bakes its desktop defaults into
-# /usr/share/glib-2.0/schemas/zz0-bluefin-modifications.gschema.override
-# (a GSettings *default-value* override, compiled into
-# gschemas.compiled — a per-user dconf still wins over it, this only
-# changes what a fresh account starts with). When set to "true", the
-# final stage below adds a same-mechanism override file that sorts
-# after Bluefin's own (zz0 and zz3) so it wins on any key both define,
-# and re-runs glib-compile-schemas:
-#   - window titlebar buttons: Bluefin's button-layout is
-#     ":minimize,maximize,close"; this reverts to ":close".
-#   - hot corners: Bluefin sets enable-hot-corners=false; this reverts
-#     to true.
-#   - Blur my Shell (blur-my-shell@aunetx) and Dash to Dock
-#     (dash-to-dock@micxgx.gmail.com) are force-disabled via the
-#     `disabled-extensions` gsettings key, which
-#     org.gnome.shell.gschema.xml documents as taking precedence over
-#     `enabled-extensions` — more robust than trying to strip them out
-#     of Bluefin's own enabled-extensions list, which is set in two
-#     separate override files.
-ARG DISABLE_BLUEFIN_GNOME_TWEAKS=true
+# OpenSSH, rebuilt with files/openssh-askpass-notify.patch. The base
+# image's ssh is plain upstream 10.6p1; the patch makes notify_start()
+# (the "Confirm user presence for key ..." request for FIDO keys) honour
+# SSH_ASKPASS_REQUIRE the way read_passphrase() already does, so with
+# SSH_ASKPASS_REQUIRE=prefer the touch request goes to the askpass dialog
+# instead of a terminal nobody is looking at (proposed upstream; drop
+# this stage once a release carries it). The version MUST equal the
+# base image's: openssh-probe fails the build when it doesn't, so a base
+# bump that moves to a new OpenSSH needs this pin (and the checksum)
+# bumped with it rather than silently downgrading ssh.
+ARG OPENSSH_VERSION=10.6p1
+ARG OPENSSH_SHA256=a9dc9565dffe8640f64d863cd29a32bc4a3dbdec0566a7fc44c5d6ee767d5f39
+
+# GCR's ssh-agent wrapper (gcr-ssh-agent) and askpass (gcr4-ssh-askpass),
+# rebuilt with files/gcr-ssh-agent-fido-prompts.patch so FIDO ("sk") keys
+# work through it: as shipped, the ssh-agent it spawns has no askpass, so
+# the security key PIN prompt fails and the touch request is never shown
+# (see the patch header; based on gcr!173, which is still open). Only
+# the two executables are replaced; they link the base's own libgcr-4,
+# so GCR_REF MUST be the base's gcr version: gcr-probe fails the build
+# otherwise. Drop this once a release carries the fix.
+ARG GCR_REPO=https://gitlab.gnome.org/GNOME/gcr.git
+ARG GCR_REF=4.4.1
+
+# libcupsfilters, rebuilt with the two printing fixes in
+# files/libcupsfilters-*.patch so PDF jobs and the CUPS test page print
+# (OpenPrinting/libcupsfilters#167 and #249; see projectbluefin/dakota#1707).
+# The version MUST equal the base's: libcupsfilters-probe fails the build
+# otherwise. Drop the stage once the base's release carries both fixes.
+ARG LIBCUPSFILTERS_VERSION=2.2.1
+ARG LIBCUPSFILTERS_SHA256=0a22b849d5068c4c86b20fbb4192d3faa3dabcc9ee844c8fd73710ed821d4860
 
 # Identity this downstream image reports as, in place of the upstream
 # Dakota base it's layered on. Rewritten in the final stage below into
@@ -120,22 +129,19 @@ ARG IMAGE_TAG=next
 # (renovate.json5) opens a PR when either digest below changes; CI builds
 # both variants from that PR.
 #
-# On `main` both pins track the upstream :stable images. On the `next`
-# branch (i.e. on this branch) they track :next instead (GNOME rolling
-# master), which is what makes that branch worth having: a new upstream
-# base arrives there days before it reaches :stable, so the kmod gets
-# exercised against a new kernel on the bleeding-edge stream instead of
-# on the one machines track. Both branches keep the same ARG names, so
-# build.yml's matrix needs no per-branch override — it reads whatever
-# this file says.
+# On `main` both pins track the upstream :testing images. On the `next`
+# branch they track :next instead (GNOME rolling master), which is what
+# makes that branch worth having: a new upstream base arrives there days
+# before it reaches :testing, so the kmod gets exercised against a new
+# kernel on the bleeding-edge stream instead of on the one machines
+# track. Both branches keep the same ARG names, so build.yml's matrix
+# needs no per-branch override — it reads whatever this file says.
 #
-# On this branch the digests are bumped BY HAND. renovate.json5's rules
-# resolve the `main` (`:stable`) pins only — Renovate takes its config
+# The digests below are bumped BY HAND on `next`. renovate.json5's rules
+# resolve the `main` (`:testing`) pins only — Renovate takes its config
 # from the repository's default branch — so there's no PR automation for
-# the two lines below. That costs little: upstream rebuilds `:next`
-# nightly, so this branch is never more than one build behind, and a
-# missed bump just means `:next` carries yesterday's base for a cycle.
-# Re-run the skopeo commands at the bottom of this block and commit.
+# them here. Re-run the skopeo commands at the bottom of this block and
+# commit.
 #
 # BASE_IMAGE is what FROM actually resolves below — the "standard"
 # Dakota variant, built by default. BASE_IMAGE_GAMING isn't consumed
@@ -313,6 +319,44 @@ RUN set -eux; \
     echo "Found PAM modules at: $so (dir: $(cat /pam-u2f-libdir))" >&2
 
 # ---------------------------------------------------------------------
+# openssh-probe — records the OpenSSH version the base image ships, for
+# openssh-builder to compare against OPENSSH_VERSION.
+# ---------------------------------------------------------------------
+FROM dakota-base AS openssh-probe
+RUN set -eux; \
+    ssh -V 2>&1 | sed -E 's/^OpenSSH_([0-9]+\.[0-9]+p[0-9]+).*/\1/' > /openssh-version; \
+    echo "Base image ships OpenSSH $(cat /openssh-version)" >&2
+
+# ---------------------------------------------------------------------
+# gcr-probe — records the gcr version the base image ships, for
+# gcr-builder to compare against GCR_REF. Read from libgcr-4's file name:
+# gcr 4.x builds it as libgcr-4.so.4.<minor>.<micro>, i.e. the first
+# three components of the release version (4.4.0.1 ships 4.4.0).
+# ---------------------------------------------------------------------
+FROM dakota-base AS gcr-probe
+RUN set -eux; \
+    so="$(find /usr/lib* -name 'libgcr-4.so.4.*' 2>/dev/null | head -n1)"; \
+    if [ -z "$so" ]; then \
+        echo "ERROR: libgcr-4.so.4.* not found in this Dakota base image." >&2; \
+        exit 1; \
+    fi; \
+    basename "$so" | sed -E 's/^libgcr-4\.so\.//' > /gcr-version; \
+    echo "Base image ships gcr $(cat /gcr-version) ($so)" >&2
+
+# ---------------------------------------------------------------------
+# libcupsfilters-probe — records the libcupsfilters release the base
+# image ships, for libcupsfilters-builder to compare against
+# LIBCUPSFILTERS_VERSION. Read from the CHANGES.md header the package
+# installs ("# CHANGES - OpenPrinting libcupsfilters v2.2.1 - ...").
+# ---------------------------------------------------------------------
+FROM dakota-base AS libcupsfilters-probe
+RUN set -eux; \
+    sed -nE '1s/^.* v([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' /usr/share/doc/libcupsfilters/CHANGES.md > /libcupsfilters-version; \
+    test -s /libcupsfilters-version; \
+    test -f /usr/lib/x86_64-linux-gnu/libcupsfilters.so.2.0.0; \
+    echo "Base image ships libcupsfilters $(cat /libcupsfilters-version)" >&2
+
+# ---------------------------------------------------------------------
 # nvidia-libdir-probe — same idea as libfprint-probe/pam-u2f-probe
 # above, applied to NVIDIA's userspace libraries: locates the real
 # 64-bit library directory already used in the Dakota base image by
@@ -403,6 +447,32 @@ COPY scripts/build-nvidia.sh /build-nvidia.sh
 RUN chmod +x /build-nvidia.sh && /build-nvidia.sh "${NVIDIA_VERSION}" /kernel-src /out "$(cat /nvidia-libdir)"
 
 # ---------------------------------------------------------------------
+# nvidia-signer — signs the modules nvidia-builder packaged with this
+# repo's module signing key, which users enroll as a MOK. Required, not
+# optional: the Dakota base boots with lockdown=integrity even with
+# Secure Boot off, and lockdown refuses unsigned modules. See README.md,
+# "Secure Boot and module signing".
+#
+# A stage of its own, like upstream's nvidia-signed-modules.bst, so the
+# slow driver build stays cached however the key changes. The key is a
+# build secret: mounted for this one RUN, never written to a layer.
+# Builds without it fail unless ALLOW_UNSIGNED_MODULES=1 (local tests
+# only; CI never sets it).
+# ---------------------------------------------------------------------
+FROM fedora:44 AS nvidia-signer
+ARG ALLOW_UNSIGNED_MODULES=0
+RUN dnf install -y openssl kmod && dnf clean all
+COPY --from=nvidia-builder /out/ /out/
+COPY --from=kernel-src-builder /out/ /kernel-src/
+COPY --from=kernel-headers /kernel-version /kernel-version
+COPY files/secure-boot/module-signing.crt /module-signing.crt
+COPY scripts/sign-modules.sh /sign-modules.sh
+RUN --mount=type=secret,id=module_signing_key,required=false \
+    chmod +x /sign-modules.sh && \
+    ALLOW_UNSIGNED_MODULES="${ALLOW_UNSIGNED_MODULES}" /sign-modules.sh \
+        /out /kernel-src /module-signing.crt /run/secrets/module_signing_key
+
+# ---------------------------------------------------------------------
 # libfprint-builder — same fork/ref used in
 # lbssousa/bluefin-initial-setup (playbooks/dakota/libfprint.yml,
 # dakota_libfprint_repo/_ref vars in group_vars/all/dakota.yml), which
@@ -446,9 +516,9 @@ RUN libdir="$(cat /libfprint-libdir)" && \
 # this task's scope (libraries + executables only).
 #
 # libfido2-devel is a BUILD-time only dependency here (needed to link
-# pam_u2f.so/pamu2fcfg against libfido2's headers/.so) — the runtime
-# libfido2.so itself is deliberately not copied into the final image;
-# see the PAM_U2F_REPO/REF comment near the top of this file for why.
+# pam_u2f.so/pamu2fcfg against libfido2's headers/.so) — at runtime
+# they load the base's own libfido2.so.1, so nothing of Fedora's is
+# copied into the final image.
 #
 # pam_u2f.so is installed into the exact directory pam-u2f-probe found
 # (-DPAM_DIR), same reasoning as libfprint-builder's --libdir above.
@@ -474,21 +544,155 @@ RUN pamdir="$(cat /pam-u2f-libdir)" && \
     DESTDIR=/out cmake --install /src/build
 
 # ---------------------------------------------------------------------
-# epson-builder — Fedora used only to download and unpack Epson's
-# binary epson-printer-utility RPM, keeping just the CUPS backend
-# (rastertoepson filter) and the ecbd network-discovery daemon — not
-# the Qt5 setup/maintenance GUI, which Dakota can't run (see
-# scripts/install-epson-utility.sh) — via
-# scripts/install-epson-utility.sh, adapted from lbssousa/bluefin's
-# build_files/20-epson.sh. Only rpm2cpio/cpio/curl are needed; nothing
-# here is compiled, and no dnf/rpm database ends up in the final
-# image, since Dakota (GNOME OS) has neither.
+# openssh-builder — builds ssh, ssh-agent and ssh-keygen (the three
+# programs that call notify_start(); see files/openssh-askpass-notify.patch)
+# from the upstream tarball plus that patch. Only those three are
+# replaced in the final image: they link nothing but libcrypto, libz and
+# glibc, all present in the base at an equal or newer version than this
+# Fedora's. --with-security-key-builtin only makes "internal" (the base's
+# ssh-sk-helper) the default SK provider, as in the base's own build;
+# without it `ssh-keygen -K` fails with "Cannot download keys without
+# provider". libfido2-devel is needed by configure, nothing links it.
+# ssh-sk-helper, which needs the base's own libfido2/libcbor,
+# and sshd, which is built against PAM/audit, are deliberately left
+# alone — neither calls notify_start().
+#
+# Paths match the base's build (/usr/libexec helpers, /etc/ssh config).
+# The tarball is pinned by checksum rather than PGP signature.
 # ---------------------------------------------------------------------
-FROM fedora:42 AS epson-builder
-RUN dnf install -y curl cpio rpm && \
+FROM fedora:44 AS openssh-builder
+ARG OPENSSH_VERSION
+ARG OPENSSH_SHA256
+RUN dnf install -y gcc make openssl-devel zlib-devel libfido2-devel patch curl && \
     dnf clean all
-COPY scripts/install-epson-utility.sh /install-epson-utility.sh
-RUN chmod +x /install-epson-utility.sh && /install-epson-utility.sh /out
+COPY --from=openssh-probe /openssh-version /openssh-version
+COPY files/openssh-askpass-notify.patch /openssh-askpass-notify.patch
+RUN set -eux; \
+    if [ "$(cat /openssh-version)" != "${OPENSSH_VERSION}" ]; then \
+        echo "ERROR: the base image ships OpenSSH $(cat /openssh-version) but OPENSSH_VERSION is ${OPENSSH_VERSION}." >&2; \
+        echo "Bump OPENSSH_VERSION and OPENSSH_SHA256 in the Containerfile." >&2; \
+        exit 1; \
+    fi; \
+    curl -fsSL -o /openssh.tar.gz "https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-${OPENSSH_VERSION}.tar.gz"; \
+    echo "${OPENSSH_SHA256}  /openssh.tar.gz" | sha256sum -c -; \
+    tar -xzf /openssh.tar.gz -C /; \
+    cd "/openssh-${OPENSSH_VERSION}"; \
+    patch -Np1 -i /openssh-askpass-notify.patch; \
+    ./configure --prefix=/usr --sysconfdir=/etc/ssh --libexecdir=/usr/libexec \
+        --with-privsep-path=/var/empty --with-security-key-builtin; \
+    make -j"$(nproc)" ssh ssh-agent ssh-keygen; \
+    grep -q '^#define ENABLE_SK_INTERNAL' config.h || \
+        { echo "ERROR: ENABLE_SK_INTERNAL is not set; ssh-keygen -K would have no default SK provider." >&2; exit 1; }; \
+    install -D -m0755 ssh ssh-agent ssh-keygen -t /out/usr/bin/
+
+# ---------------------------------------------------------------------
+# gcr-builder — builds gcr at the base's version with
+# files/gcr-ssh-agent-fido-prompts.patch, runs the ssh-agent/askpass
+# tests, and keeps only /usr/libexec/gcr-ssh-agent and
+# /usr/libexec/gcr4-ssh-askpass. The libraries built along the way are
+# discarded: both executables use only libgcr-4/gck-2's public API and
+# load the base's copies at runtime, next to a glib (2.90) no older than
+# this Fedora's. GTK, introspection and docs are off (not needed for
+# these two). find_program() resolves ssh-agent/ssh-add to /usr/bin,
+# which is where the base has them too.
+# ---------------------------------------------------------------------
+FROM fedora:44 AS gcr-builder
+ARG GCR_REPO
+ARG GCR_REF
+RUN dnf install -y meson ninja-build gcc git gettext pkgconf-pkg-config \
+        glib2-devel libgcrypt-devel p11-kit-devel libsecret-devel \
+        systemd-devel "pkgconfig(systemd)" openssh-clients gnupg2 patch && \
+    dnf clean all
+COPY --from=gcr-probe /gcr-version /gcr-version
+COPY files/gcr-ssh-agent-fido-prompts.patch /gcr-ssh-agent-fido-prompts.patch
+RUN set -eux; \
+    if [ "$(cat /gcr-version)" != "$(echo "${GCR_REF}" | cut -d. -f1-3)" ]; then \
+        echo "ERROR: the base image ships gcr $(cat /gcr-version) but GCR_REF is ${GCR_REF}." >&2; \
+        echo "Bump GCR_REF in the Containerfile (and check the patch still applies)." >&2; \
+        exit 1; \
+    fi; \
+    git clone --branch "${GCR_REF}" --depth 1 "${GCR_REPO}" /src; \
+    cd /src; \
+    patch -Np1 -i /gcr-ssh-agent-fido-prompts.patch; \
+    meson setup build --prefix=/usr --libexecdir=/usr/libexec \
+        -Dgtk4=false -Dintrospection=false -Dvapi=false -Dgtk_doc=false \
+        -Dcrypto=libgcrypt -Dssh_agent=true -Dsystemd=enabled \
+        -Dgpg_path=/usr/bin/gpg; \
+    ninja -C build; \
+    meson test -C build --print-errorlogs --suite gcr-ssh-agent; \
+    meson test -C build --print-errorlogs ssh-askpass; \
+    install -D -m0755 build/gcr/gcr-ssh-agent build/gcr/gcr4-ssh-askpass \
+        -t /out/usr/libexec/
+
+# ---------------------------------------------------------------------
+# libcupsfilters-builder — builds libcupsfilters at the base's version
+# with the two printing fixes below, and keeps only the shared library:
+#   files/libcupsfilters-flush-pdf-before-page-count.patch
+#       (OpenPrinting/libcupsfilters#167; PDF jobs failing with
+#       "Missing Root object"; also in projectbluefin/dakota#1724)
+#   files/libcupsfilters-banner-close-output.patch
+#       (OpenPrinting/libcupsfilters#249; the CUPS test page,
+#       application/vnd.cups-pdf-banner, failing with "universal filter
+#       failed"; see projectbluefin/dakota#1707)
+# The filters under /usr/lib/cups/filter and cupsd's helpers link the
+# library dynamically, so replacing libcupsfilters.so.2.0.0 is enough.
+# Its dependencies are soname-stable and already in the base, except
+# libjxl: this Fedora has 0.11, the base 0.12, so the library would not
+# load. It is therefore built --without-jpegxl (JPEG XL *input images*
+# are no longer converted by the image filters; nothing else changes).
+# Revisit if this Fedora catches up to the base's libjxl.
+# LIBCUPSFILTERS_VERSION MUST be the base's: the probe fails the build
+# otherwise, so a base bump with a newer libcupsfilters (which may carry
+# these fixes) is looked at instead of silently downgraded.
+# ---------------------------------------------------------------------
+FROM fedora:44 AS libcupsfilters-builder
+ARG LIBCUPSFILTERS_VERSION
+ARG LIBCUPSFILTERS_SHA256
+RUN dnf install -y gcc gcc-c++ make patch curl xz pkgconf-pkg-config \
+        cups-devel pdfio-devel poppler-cpp-devel poppler-devel \
+        ghostscript ghostscript-devel lcms2-devel libjpeg-turbo-devel libpng-devel \
+        libtiff-devel libexif-devel fontconfig-devel \
+        dbus-devel qpdf-devel mupdf poppler-utils cups-ipptool && \
+    dnf clean all
+COPY --from=libcupsfilters-probe /libcupsfilters-version /libcupsfilters-version
+COPY files/libcupsfilters-flush-pdf-before-page-count.patch files/libcupsfilters-banner-close-output.patch /
+RUN set -eux; \
+    if [ "$(cat /libcupsfilters-version)" != "${LIBCUPSFILTERS_VERSION}" ]; then \
+        echo "ERROR: the base image ships libcupsfilters $(cat /libcupsfilters-version) but LIBCUPSFILTERS_VERSION is ${LIBCUPSFILTERS_VERSION}." >&2; \
+        echo "Bump LIBCUPSFILTERS_VERSION/SHA256 (or drop this stage if the base carries the fixes)." >&2; \
+        exit 1; \
+    fi; \
+    curl -fsSL -o /src.tar.xz "https://github.com/OpenPrinting/libcupsfilters/releases/download/${LIBCUPSFILTERS_VERSION}/libcupsfilters-${LIBCUPSFILTERS_VERSION}.tar.xz"; \
+    echo "${LIBCUPSFILTERS_SHA256}  /src.tar.xz" | sha256sum -c -; \
+    tar -xJf /src.tar.xz -C /; \
+    cd "/libcupsfilters-${LIBCUPSFILTERS_VERSION}"; \
+    patch -Np1 -i /libcupsfilters-flush-pdf-before-page-count.patch; \
+    patch -Np1 -i /libcupsfilters-banner-close-output.patch; \
+    ./configure --prefix=/usr --libdir=/usr/lib/x86_64-linux-gnu \
+        --sysconfdir=/etc --localstatedir=/var --disable-static \
+        --without-jpegxl; \
+    make -j"$(nproc)"; \
+    install -D -m0755 .libs/libcupsfilters.so.2.0.0 -t /out/usr/lib/x86_64-linux-gnu/
+
+# ---------------------------------------------------------------------
+# libfuse2 — the FUSE 2 library (libfuse.so.2) that AppImages built
+# with the classic type-2 runtime dlopen to mount themselves. The base
+# ships only FUSE 3 (libfuse3, fusermount3, with fusermount as a
+# symlink to it), so those AppImages fail with "dlopen(): error loading
+# libfuse.so.2". AppImages built with the newer static runtime need
+# only fusermount, which the base already has.
+#
+# Only the library comes from Fedora's fuse-libs: it links nothing but
+# libc, and mounts by exec'ing /usr/bin/fusermount, which fusermount3
+# serves (same approach as Ubuntu's libfuse2t64 on a fuse3 system).
+# Fedora's fusermount (FUSE 2) is NOT shipped: the base's setuid
+# fusermount3 stays the only mount helper.
+# ---------------------------------------------------------------------
+FROM fedora:44 AS libfuse2-builder
+RUN dnf install -y fuse-libs && dnf clean all && \
+    install -D -m0755 /usr/lib64/libfuse.so.2.9.9 \
+        /out/usr/lib/x86_64-linux-gnu/libfuse.so.2.9.9 && \
+    ln -s libfuse.so.2.9.9 /out/usr/lib/x86_64-linux-gnu/libfuse.so.2
 
 # ---------------------------------------------------------------------
 # final — Dakota + all payloads, baked into the image. /usr is
@@ -503,14 +707,74 @@ FROM dakota-base
 ARG IMAGE_NAME
 ARG IMAGE_VENDOR
 ARG IMAGE_TAG
-ARG DISABLE_BLUEFIN_GNOME_TWEAKS
 
 COPY --from=kernel-headers /kernel-version /kernel-version
-COPY --from=nvidia-builder /out/ /
-# COPY --from=libfprint-builder /out/usr/ /usr/
+COPY --from=nvidia-signer /out/ /
+COPY --from=libfprint-builder /out/usr/ /usr/
 COPY --from=pam-u2f-builder /out/usr/ /usr/
-# COPY --from=epson-builder /out/ /
+COPY --from=openssh-builder /out/usr/ /usr/
+COPY --from=gcr-builder /out/usr/ /usr/
+COPY --from=libcupsfilters-builder /out/usr/ /usr/
+COPY --from=libfuse2-builder /out/usr/ /usr/
 COPY files/nvidia-blacklist-nouveau.conf /usr/lib/modprobe.d/nvidia-blacklist-nouveau.conf
+
+# Module options for nvidia.ko / nvidia-drm.ko, applied at load time.
+# The PreserveVideoMemoryAllocations pair is what makes the suspend /
+# hibernate units installed by build-nvidia.sh actually do something —
+# without it /proc/driver/nvidia/suspend never exists, the driver vetoes
+# kernel PM outright (nv_pmops_suspend returns -5) and the machine
+# cannot sleep at all. Same content negativo17's nvidia-kmod-common RPM
+# ships and projectbluefin/dakota ships, i.e. what Bazzite, Bluefin and
+# BlueBuild all end up with via that RPM.
+COPY files/nvidia-driver-params.conf /usr/lib/modprobe.d/nvidia.conf
+
+# Explicit, ordered load of nvidia / nvidia-modeset / nvidia-drm /
+# nvidia-uvm. Without this the modules only come in as a side effect of
+# the `nvidia-drm.modeset=1` karg (the kernel's unknown_bootoption path
+# calls request_module on it), which leaves the load order up to
+# nvidia-drm.ko's depends= list and never loads nvidia-uvm at all.
+COPY files/nvidia-modules-load.conf /usr/lib/modules-load.d/nvidia.conf
+
+# Creates /dev/nvidia* before GDM. The load-bearing fix for the missing
+# graphical environment: gnome-shell is unprivileged and cannot mknod,
+# and nvidia-modprobe is deliberately not setuid here, so the nodes have
+# to exist before the greeter's first EGL init. Same unit as projectbluefin/dakota's nvidia-device-nodes.bst.
+COPY files/nvidia-device-nodes.service /usr/lib/systemd/system/nvidia-device-nodes.service
+
+# udev equivalent, for the case the systemd unit can't cover: an
+# unprivileged (rootless) container asking for the GPU has no privilege
+# to mknod and nvidia.ko never creates the nodes. Ported from
+# negativo17/nvidia-kmod-common's 60-nvidia.rules, the RPM that
+# Bazzite, Bluefin and BlueBuild all install.
+COPY files/60-nvidia.rules /usr/lib/udev/rules.d/60-nvidia.rules
+
+# Enablement is baked as symlinks under /usr/lib/systemd/system, mirroring
+# each unit's [Install] section — NOT shipped as a systemd preset. Presets
+# are applied only by global-preset-all.service, gated on
+# ConditionFirstBoot=yes, and per machine-id(5) a bootc/composefs boot is
+# never a first boot (/etc/machine-id already holds a valid ID), so a
+# preset leaves every unit disabled. Here that means no
+# nvidia-device-nodes.service, hence no /dev/nvidiactl or /dev/nvidia0,
+# hence gnome-shell SIGSEGV in cogl_renderer_is_hardware_accelerated and
+# GDM giving up — while gdm.service stays active and `systemctl --failed`
+# stays empty. Symlinks in the immutable /usr need no first-boot
+# detection and survive `bootc switch`. See README.md, "Why the
+# enablement is a symlink and not a preset".
+#
+# The sleep units are WantedBy the systemd-*.service they hook, not
+# multi-user.target: linking them there would run nvidia-sleep.sh at boot.
+RUN cd /usr/lib/systemd/system && \
+    mkdir -p multi-user.target.wants \
+             systemd-suspend.service.wants \
+             systemd-hibernate.service.wants \
+             systemd-suspend-then-hibernate.service.wants && \
+    ln -s ../nvidia-device-nodes.service multi-user.target.wants/ && \
+    ln -s ../nvidia-suspend.service systemd-suspend.service.wants/ && \
+    ln -s ../nvidia-resume.service systemd-suspend.service.wants/ && \
+    ln -s ../nvidia-hibernate.service systemd-hibernate.service.wants/ && \
+    ln -s ../nvidia-resume.service systemd-hibernate.service.wants/ && \
+    ln -s ../nvidia-suspend-then-hibernate.service systemd-suspend-then-hibernate.service.wants/ && \
+    ln -s ../nvidia-resume.service systemd-suspend-then-hibernate.service.wants/
 
 # Keeps fprintd resident (--no-timeout) instead of idle-exiting and
 # having to cold-reopen the Goodix 538d sensor on every fingerprint
@@ -520,7 +784,25 @@ COPY files/nvidia-blacklist-nouveau.conf /usr/lib/modprobe.d/nvidia-blacklist-no
 # files/fprintd-no-timeout.conf and README.md, "Known limitations",
 # for the full chain from that timeout to the lock screen occasionally
 # showing no password/fingerprint prompt at all.
-# COPY files/fprintd-no-timeout.conf /usr/lib/systemd/system/fprintd.service.d/10-no-timeout.conf
+COPY files/fprintd-no-timeout.conf /usr/lib/systemd/system/fprintd.service.d/10-no-timeout.conf
+
+# Kills the excess when gdm-session-worker processes pile up on the lock
+# screen, before they use up root's system-bus connections and take the
+# password prompt with them; never a session leader. Contains the flood, its
+# cause is still open: see README.md, "Lock screen occasionally shows no
+# password/fingerprint prompt". Enabled by a /usr symlink, not a preset — see
+# the NVIDIA units above. Fail here if a base bump drops a tool it depends on,
+# since at runtime that would only show up as a watchdog that never acts.
+COPY files/gdm-worker-watchdog.sh /usr/libexec/gdm-worker-watchdog
+COPY files/gdm-worker-watchdog.service /usr/lib/systemd/system/gdm-worker-watchdog.service
+RUN set -eux; \
+    ln -s ../gdm-worker-watchdog.service \
+        /usr/lib/systemd/system/multi-user.target.wants/; \
+    test -x /usr/libexec/gdm-worker-watchdog; \
+    bash -n /usr/libexec/gdm-worker-watchdog; \
+    for tool in pgrep awk getconf busctl journalctl loginctl ps timeout; do \
+        command -v "$tool"; \
+    done
 
 # Makes a YubiKey that was already plugged in at boot visible to GnuPG
 # (`gpg --card-status`) without hand-restarting pcscd first. Replaces
@@ -530,7 +812,7 @@ COPY files/nvidia-blacklist-nouveau.conf /usr/lib/modprobe.d/nvidia-blacklist-no
 # can grab the card ahead of scdaemon's exclusive connect any more.
 # See files/opensc-p11-kit.module for the full diagnosis and README.md,
 # "Making the YubiKey visible to GnuPG at boot".
-# COPY files/opensc-p11-kit.module /usr/share/p11-kit/modules/opensc.module
+COPY files/opensc-p11-kit.module /usr/share/p11-kit/modules/opensc.module
 
 # Guard for the COPY above: it only helps as long as the base image
 # still ships OpenSC and registers it nowhere else. If OpenSC ever
@@ -539,28 +821,105 @@ COPY files/nvidia-blacklist-nouveau.conf /usr/lib/modprobe.d/nvidia-blacklist-no
 # starts registering opensc-pkcs11.so, the override is silently
 # bypassed through that one. Either way the build should say so rather
 # than ship something that quietly stopped doing its job.
-# RUN set -eux; \
-#     test -n "$(find /usr/lib /usr/lib64 -name 'opensc-pkcs11.so' -print -quit 2>/dev/null)"; \
-#     others="$(grep -rlF 'opensc-pkcs11.so' /usr/share/p11-kit/modules \
-#         | grep -vx '/usr/share/p11-kit/modules/opensc.module' || true)"; \
-#     if [ -n "${others}" ]; then \
-#         echo "OpenSC still registered by other p11-kit module file(s): ${others}" >&2; \
-#         exit 1; \
-#     fi
+RUN set -eux; \
+    test -n "$(find /usr/lib /usr/lib64 -name 'opensc-pkcs11.so' -print -quit 2>/dev/null)"; \
+    others="$(grep -rlF 'opensc-pkcs11.so' /usr/share/p11-kit/modules \
+        | grep -vx '/usr/share/p11-kit/modules/opensc.module' || true)"; \
+    if [ -n "${others}" ]; then \
+        echo "OpenSC still registered by other p11-kit module file(s): ${others}" >&2; \
+        exit 1; \
+    fi
 
 # Kernel command-line args baked in via bootc's kargs.d mechanism
 # (/usr/lib/bootc/kargs.d/*.toml — applied to the BLS entry bootc
 # writes on every deployment, e.g. after `bootc switch`/`upgrade`).
-# This is the actual fix for nouveau grabbing the GPU before nvidia.ko
-# ever gets a chance to: the modprobe.d blacklist above only takes
-# effect once /usr is mounted, but nouveau binds the PCI device
-# earlier, inside the initramfs (dracut honors rd.driver.blacklist=
-# from the kernel command line at that stage; `rhgb quiet` triggers
-# early KMS, which is what races nvidia.ko). See files/nvidia-kargs.toml
-# and README.md. Kargs only take effect on deployments created after
-# this file lands in the image — a fresh `bootc switch`/`upgrade` is
-# required, not just a reboot.
-COPY files/nvidia-kargs.toml /usr/lib/bootc/kargs.d/30-nvidia-blacklist-nouveau.toml
+#
+# Two separate things, both only fixable from here:
+#
+# 1. nouveau grabbing the GPU before nvidia.ko ever gets a chance to:
+#    the modprobe.d blacklist only takes effect once /usr is mounted,
+#    but nouveau binds the PCI device earlier, inside the initramfs
+#    (dracut honors rd.driver.blacklist= from the kernel command line
+#    at that stage; `rhgb quiet` triggers early KMS, which is what
+#    races nvidia.ko).
+#
+# 2. simpledrm claiming the framebuffer inside the initramfs, before
+#    pivot_root, after which nvidia-drm cannot attach at all — symptom
+#    is a black screen. initcall_blacklist= is the only lever, because
+#    the GNOME OS initramfs is built upstream without knowledge of
+#    NVIDIA and never consults our /usr/lib/modprobe.d. All three
+#    reference implementations carry this argument for exactly that
+#    reason: projectbluefin/dakota's nvidia-kargs.bst,
+#    negativo17's nvidia-boot-update (CMDLINE_ARGS_ALWAYS_REMOVE), and
+#    BlueBuild's setdrmvariables.sh.
+#
+# See files/nvidia-kargs.toml and README.md. Kargs only take effect on
+# deployments created after this file lands in the image — a fresh
+# `bootc switch`/`upgrade` is required, not just a reboot.
+COPY files/nvidia-kargs.toml /usr/lib/bootc/kargs.d/30-nvidia.toml
+
+# `ujust gnome-pure-toggle`: per-user switch between stock GNOME and
+# Bluefin's desktop defaults (see the recipe for details), and the
+# `ujust yubikey-*` recipes below.
+COPY files/60-custom.just /usr/share/ublue-os/just/60-custom.just
+# `ujust yubikey-u2f`, `yubikey-gpg`, `yubikey-ssh`: interactive YubiKey
+# management (pam_u2f keys, the OpenPGP card's key, resident SSH keys); see
+# files/yubikey-manage. The build fails if a tool it drives goes missing.
+COPY files/yubikey-manage /usr/libexec/dakota-inspiron-5490/yubikey-manage
+RUN set -eux; \
+    chmod 0755 /usr/libexec/dakota-inspiron-5490/yubikey-manage; \
+    for c in gum python3 fido2-token fido2-assert pamu2fcfg gpg gpgconf ssh-keygen; do \
+        command -v "$c"; \
+    done; \
+    bash -n /usr/libexec/dakota-inspiron-5490/yubikey-manage
+
+# Login shells: fish (from the base) is the default for every regular
+# account; bash stays installed and both are listed in /etc/shells, so
+# `chsh` can switch either way.
+#  - /etc/default/useradd covers new accounts: AccountsService (hence
+#    gnome-initial-setup and GNOME Settings) runs useradd without -s.
+#  - fish-default-shell-migrate.service covers accounts that already
+#    exist on a machine switching to this image: once per machine, it
+#    moves those still on bash to fish (README.md, "Default shell").
+#  - Homebrew already ships its fish hook in the base
+#    (vendor_conf.d/ublue-brew.fish); the build checks it is still there.
+# Enabled by a /usr symlink, not a preset — see the NVIDIA units above.
+COPY files/useradd-defaults /etc/default/useradd
+COPY files/fish-default-shell-migrate /usr/libexec/fish-default-shell-migrate
+COPY files/fish-default-shell-migrate.service /usr/lib/systemd/system/fish-default-shell-migrate.service
+# The base defines `caffeinate` (hold off sleep, like macOS) only in
+# /etc/profile.d/caffeinate.sh, which fish never reads; this is the same
+# function for fish. Drop it if projectbluefin/common ships its own.
+COPY files/caffeinate.fish /usr/share/fish/vendor_functions.d/caffeinate.fish
+RUN set -eux; \
+    for sh in /usr/bin/bash /usr/bin/fish; do \
+        test -x "$sh"; \
+        grep -qx "$sh" /etc/shells || echo "$sh" >> /etc/shells; \
+    done; \
+    ln -s ../fish-default-shell-migrate.service \
+        /usr/lib/systemd/system/multi-user.target.wants/; \
+    useradd -D | grep -qx 'SHELL=/usr/bin/fish'; \
+    command -v usermod; \
+    test -f /usr/share/fish/vendor_conf.d/ublue-brew.fish
+
+# `ujust bluefin-cli` (Dakota's system.just) runs ublue-bling, which
+# appends a `source .../bling.fish` block to ~/.config/fish/config.fish
+# when $SHELL is fish — but never creates that directory, so it fails
+# with "No such file or directory" for anyone whose fish hasn't run yet.
+# Bash never hits this (~/.bashrc lives in $HOME itself). Otherwise
+# bling.fish matches bling.sh: the same aliases (as abbreviations), and
+# direnv/starship/zoxide/mise hooks, with `open` covered by fish's own
+# function. Fixed in place with a mkdir before the append; the build
+# fails if ublue-bling changes so that the sed no longer applies (drop
+# this then, if upstream fixed it). Upstream:
+# projectbluefin/common, system_files/shared/usr/bin/ublue-bling.
+RUN set -eux; \
+    f=/usr/bin/ublue-bling; \
+    grep -q '^    cat<<EOF >> "${TARGET_CONFIG_FILE}"$' "$f"; \
+    sed -i 's|^    cat<<EOF >> "${TARGET_CONFIG_FILE}"$|    mkdir -p "$(dirname "${TARGET_CONFIG_FILE}")"\n&|' "$f"; \
+    grep -q '^    mkdir -p "$(dirname "${TARGET_CONFIG_FILE}")"$' "$f"; \
+    grep -q 'BLING_SCRIPT_SOURCE="bling.fish"' "$f"; \
+    test -f /usr/share/ublue-os/bling/bling.fish
 
 # Rewrite this downstream image's identity into /etc/os-release,
 # overwriting the upstream Dakota base's own IMAGE_NAME/IMAGE_VENDOR/
@@ -590,28 +949,6 @@ RUN set -eux; \
         "${IMAGE_NAME}" "${image_flavor}" "${IMAGE_VENDOR}" "${IMAGE_VENDOR}" "${IMAGE_NAME}" "${IMAGE_TAG}" \
         > /usr/share/ublue-os/image-info.json
 
-# Reverts the three Bluefin GNOME defaults described at the
-# DISABLE_BLUEFIN_GNOME_TWEAKS ARG comment near the top of this file.
-# "zz9" sorts after both of Bluefin's own override files (zz0 and zz3
-# at the time of writing), which is what makes it win on button-layout
-# and enable-hot-corners; disabled-extensions doesn't need that,
-# since Bluefin's files never set that key. glib-compile-schemas is
-# already shipped in the Dakota base image, so no extra tooling stage
-# is needed to rerun it.
-# RUN if [ "${DISABLE_BLUEFIN_GNOME_TWEAKS}" = "true" ]; then \
-#         printf '%s\n' \
-#             '[org.gnome.desktop.wm.preferences]' \
-#             "button-layout=':close'" \
-#             '' \
-#             '[org.gnome.desktop.interface]' \
-#             'enable-hot-corners=true' \
-#             '' \
-#             '[org.gnome.shell]' \
-#             "disabled-extensions=['blur-my-shell@aunetx', 'dash-to-dock@micxgx.gmail.com']" \
-#             > /usr/share/glib-2.0/schemas/zz9-dakota-inspiron-5490-gnome-tweaks.gschema.override; \
-#         glib-compile-schemas /usr/share/glib-2.0/schemas; \
-#     fi
-
 # Signing policy — mirrors lbssousa/bluefin's build_files/00-signing.sh
 # and Dakota's own convention for verified registries (its shipped
 # /usr/lib/pki/containers/ublue-os*.pub + registries.d/ublue-os.yaml).
@@ -626,35 +963,79 @@ RUN chmod +x /configure-signing-policy.sh && \
     /configure-signing-policy.sh /cosign.pub && \
     rm -f /cosign.pub /configure-signing-policy.sh
 
+# Secure Boot / lockdown: the NVIDIA modules only load once our
+# certificate is enrolled as a MOK, and enrollment rides on the base's
+# own shim chain (`ujust enroll-nvidia-secure-boot-key` runs Dakota's
+# dakota-secure-boot first). Fail if a base bump drops any of that, or
+# if a module reached this stage unsigned without ALLOW_UNSIGNED_MODULES.
+# See README.md, "Secure Boot and module signing".
+ARG ALLOW_UNSIGNED_MODULES=0
+RUN set -eux; \
+    test -x /usr/libexec/dakota-secure-boot; \
+    test -f /usr/lib/dakota/secure-boot/shimx64.efi; \
+    command -v mokutil; \
+    test -f /usr/lib/dakota-inspiron-5490/secure-boot/module-signing.der; \
+    [ "${ALLOW_UNSIGNED_MODULES}" = 1 ] && exit 0; \
+    kver="$(cat /kernel-version)"; \
+    signer="$(openssl x509 -inform DER -noout -subject -nameopt multiline \
+        -in /usr/lib/dakota-inspiron-5490/secure-boot/module-signing.der \
+        | sed -n 's/^ *commonName *= *//p')"; \
+    for ko in /usr/lib/modules/"$kver"/extra/nvidia*.ko; do \
+        [ "$(modinfo -F signer "$ko")" = "$signer" ]; \
+    done
+
 # Post-install steps. depmod is our own addition (specific to having
 # added an out-of-tree kernel module); ldconfig -r is the same step
 # that Dakota's own docs/oci-assembly.md describes as "load-bearing —
 # removing it breaks the image in ways that only show up after a
 # bootc switch", needed here because we replaced libfprint-2.so and
-# added new NVIDIA .so files.
+# added new NVIDIA .so files and libfuse.so.2.
 RUN kver="$(cat /kernel-version)" && \
     depmod -a "$kver" && \
     ldconfig -r / && \
     rm -f /kernel-version
 
-# Epson epson-printer-utility post-install steps (replicated from the
-# RPM's post-install scriptlet, which cannot run in a container build;
-# see scripts/install-epson-utility.sh for the file-layout half of
-# this). Only the pieces printing actually needs — systemctl enable
-# registers the ecbd daemon (network printer discovery) to start at
-# boot; the /etc/services entry registers its port (cbtd 35587/tcp),
-# safe to edit since /etc is mutable in bootc and 3-way merged on
-# upgrade. (The GUI setup/maintenance utility itself is not shipped —
-# see scripts/install-epson-utility.sh for why.)
-# RUN systemctl enable ecbd.service && \
-#     if ! grep -q 'cbtd' /etc/services 2>/dev/null; then \
-#         printf '\ncbtd\t35587/tcp\t# Epson printer backend\n' >> /etc/services; \
-#     fi
+# YubiKey FIDO2/U2F: pam_u2f.so and pamu2fcfg rely on the base's
+# libfido2 (see the PAM_U2F_REPO comment at the top), as do
+# ssh-sk-helper and the fido2-token/-cred/-assert tools. Fail here if a
+# base bump drops it or changes its soname, instead of shipping a PAM
+# module that can't load at login/sudo time.
+RUN set -eux; \
+    pam_u2f="$(find /usr/lib* -name 'pam_u2f.so' -print -quit)"; \
+    test -n "${pam_u2f}"; \
+    for f in "${pam_u2f}" /usr/bin/pamu2fcfg /usr/libexec/ssh-sk-helper; do \
+        ldd "$f" | grep -q 'libfido2\.so\.1 => /usr/'; \
+        if ldd "$f" | grep -q 'not found'; then ldd "$f" >&2; exit 1; fi; \
+    done; \
+    command -v fido2-token; \
+    test -f /usr/lib/udev/rules.d/60-fido-id.rules
 
-# Device nodes (e.g. /dev/ecblp0) created by the epson-printer-utility
-# RPM's post-install scriptlet on a real install cannot be stored in
-# OCI image layers; none should exist here since we never ran the
-# scriptlet, but clean up defensively to avoid rechunking failures.
-# RUN find / -xdev \( -type c -o -type b -o -type p -o -type s \) -name 'ecblp*' -delete 2>/dev/null || true
+# libfprint fork: fprintd must load OUR libfprint-2.so.2, from the
+# libdir libfprint-probe found (i.e. the copy that overwrote the stock
+# one, carrying the fork-only goodixtls53xd driver), with everything it
+# needs resolving in the base. Catches a fork bump that changes the
+# soname or picks up a dependency the base lacks.
+COPY --from=libfprint-probe /libfprint-libdir /libfprint-libdir
+RUN set -eux; \
+    libdir="$(cat /libfprint-libdir)"; \
+    fprintd="$(command -v fprintd || find /usr/libexec /usr/lib* -name fprintd -type f -print -quit)"; \
+    test -n "${fprintd}"; \
+    ldd "${fprintd}" | grep -q "libfprint-2\.so\.2 => ${libdir}/"; \
+    for f in "${fprintd}" "${libdir}/libfprint-2.so.2"; do \
+        if ldd "$f" | grep -q 'not found'; then ldd "$f" >&2; exit 1; fi; \
+    done; \
+    grep -q goodixtls53xd "${libdir}/libfprint-2.so.2"; \
+    rm -f /libfprint-libdir
+
+# AppImage support: libfuse.so.2 must be in the loader cache (AppImages
+# dlopen it by soname) and resolve against the base, and the fusermount
+# it execs must still be the base's setuid fusermount3.
+RUN set -eux; \
+    ldconfig -p | grep -q 'libfuse\.so\.2 .*=> /usr/lib/x86_64-linux-gnu/libfuse\.so\.2$'; \
+    if ldd /usr/lib/x86_64-linux-gnu/libfuse.so.2 | grep -q 'not found'; then \
+        ldd /usr/lib/x86_64-linux-gnu/libfuse.so.2 >&2; exit 1; \
+    fi; \
+    [ "$(readlink -f /usr/bin/fusermount)" = /usr/bin/fusermount3 ]; \
+    test -u /usr/bin/fusermount3
 
 RUN bootc container lint
