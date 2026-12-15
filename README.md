@@ -51,9 +51,9 @@ model, so the repo and images use the model name.
   Dakota base, so no `brew install libfido2` is needed; the build fails
   if that ever stops being true.
   The image ships it inactive: no PAM file names `pam_u2f.so` until
-  `ujust yubikey-u2f enable` adds it to `/etc/pam.d/system-auth`, a
+  `ujust security-key-u2f enable` adds it to `/etc/pam.d/system-auth`, a
   plain file on this base (no `authselect`), along with the sandbox
-  drop-in polkit needs (see ["Managing the YubiKey"](#managing-the-yubikey-ujust-yubikey)).
+  drop-in polkit needs (see ["Managing the security key"](#managing-the-security-key-ujust-security-key)).
   Upstream is adding the same package, also inactive
   ([projectbluefin/dakota#1901](https://github.com/projectbluefin/dakota/pull/1901));
   once a base carries it, this build can go, since both install to the
@@ -865,28 +865,28 @@ gpg --card-status        # must still see the card
 (`p11-kit` itself is deliberately left out of `enable-in`, which is
 what makes the first command a meaningful check.)
 
-## Managing the YubiKey: `ujust yubikey-*`
+## Managing the security key: `ujust security-key-*`
 
-Three interactive recipes manage a YubiKey (or another FIDO2 / OpenPGP
-card security key) for the logged-in user, without privileges except
-where noted (`sudo`, for the PAM and systemd files of `yubikey-u2f`). They are a terminal port of the Omarchy shell overlay in
+Three interactive recipes manage a FIDO2 / OpenPGP card security key
+(a YubiKey, a Nitrokey, a SoloKey, a Token2…) for the logged-in user, without privileges except
+where noted (`sudo`, for the PAM and systemd files of `security-key-u2f`). They are a terminal port of the Omarchy shell overlay in
 [lbssousa/security-key-omarchy](https://github.com/lbssousa/security-key-omarchy),
 with the staged OpenPGP import of
 [lbssousa/omarchy-yubikey](https://github.com/lbssousa/omarchy-yubikey).
 Each one shows the key's state, then a menu (`gum`); an argument runs one
-step directly. The logic lives in `files/yubikey-manage`, installed as
-`/usr/libexec/dakota-inspiron-5490/yubikey-manage`; the recipes in
+step directly. The logic lives in `files/security-key-manage`, installed as
+`/usr/libexec/dakota-inspiron-5490/security-key-manage`; the recipes in
 `files/60-custom.just` only call it. PINs and passphrases go straight
 to the tool that asks for them (`pamu2fcfg`, gpg's pinentry,
 `ssh-keygen`), never through the script.
 
 ```bash
-ujust yubikey-u2f    # status | enable | disable | register | remove | pin-on | pin-off
-ujust yubikey-gpg    # status | import | trust | remove
-ujust yubikey-ssh    # status | import | host | remove
+ujust security-key-u2f    # status | enable | disable | register | remove | pin-on | pin-off
+ujust security-key-gpg    # status | import | trust | remove
+ujust security-key-ssh    # status | import | host | remove
 ```
 
-- **`yubikey-u2f`, signing in with the key.** The image ships `pam_u2f`
+- **`security-key-u2f`, signing in with the key.** The image ships `pam_u2f`
   inactive, as upstream does (projectbluefin/dakota#1901 packages it and
   leaves every PAM stack alone); `enable` turns it on, for everyone on
   the machine:
@@ -898,7 +898,7 @@ ujust yubikey-ssh    # status | import | host | remove
     GDM's login and lock screens don't: `gdm-password` uses
     `password-auth`. `nouserok` lets anyone with no key file through to
     the password, so nobody is locked out.
-  - `/etc/systemd/system/polkit-agent-helper@.service.d/yubikey-u2f.conf`
+  - `/etc/systemd/system/polkit-agent-helper@.service.d/security-key-u2f.conf`
     opens `polkit-agent-helper@.service`'s sandbox for pam_u2f: hidraw
     devices, `/dev/urandom` and `/dev/random`, a read-only `$HOME`, and
     `AF_NETLINK` for libfido2's device lookup. Without it, pam_u2f fails
@@ -912,7 +912,10 @@ ujust yubikey-ssh    # status | import | host | remove
   uses a key. `disable` takes out every `pam_u2f` line sudo and polkit
   reach (and the `# BEGIN/END yubikey pam_u2f` markers of
   bluefin-initial-setup's `yubikey-setup-pam`, which wrote the same two
-  things) and the drop-in, and keeps the registered keys.
+  things) and the drop-in, and keeps the registered keys. The drop-in's
+  old name, `yubikey-u2f.conf` (from when the recipes were called
+  `yubikey-*`, and still the one `yubikey-setup-pam` writes), keeps
+  working: `enable` renames it and `disable` removes it.
 
   It finds the `pam_u2f.so`
   lines sudo and polkit reach and only registers a key where they read:
@@ -927,7 +930,7 @@ ujust yubikey-ssh    # status | import | host | remove
   which could never sign in. Registering offers `enable` first when
   sudo and polkit don't use pam_u2f yet, and `enable` offers to
   register when no key is.
-- **`yubikey-gpg`, the OpenPGP key on the card.** `import` fetches the
+- **`security-key-gpg`, the OpenPGP key on the card.** `import` fetches the
   public key into a private, temporary keyring, from the URL stored on
   the card (`gpg --card-edit`, `admin`, `url`) or else the keyservers
   in `~/.gnupg/dirmngr.conf`, and only copies it into your keyring when
@@ -936,7 +939,7 @@ ujust yubikey-ssh    # status | import | host | remove
   commits and tags with it. Run again, it updates the key (a new expiry
   date, new subkeys). `remove` takes it out of the keyring again, and
   refuses when gpg keeps a secret part of it on disk.
-- **`yubikey-ssh`, resident SSH keys.** `import` runs `ssh-keygen -K`
+- **`security-key-ssh`, resident SSH keys.** `import` runs `ssh-keygen -K`
   in a private directory under `$XDG_RUNTIME_DIR` and copies complete
   pairs into `~/.ssh` (0600/0644), never over a file already there.
   For a key whose application names a git host (`ssh:github.com`,
@@ -953,7 +956,7 @@ Not ported from the overlay: making new resident SSH keys and deleting
 them from the security key, both of which `ssh-keygen -O resident` and
 `fido2-token -D` do directly.
 
-`tests/yubikey-manage-test.sh` runs the three recipes inside the built
+`tests/security-key-manage-test.sh` runs the three recipes inside the built
 image, with the security key stubbed (`fido2-token`, `fido2-assert`,
 `pamu2fcfg`, `ssh-keygen -K`, the card behind `gpg --card-status`) and
 everything else real: gpg imports a key served over HTTP into a

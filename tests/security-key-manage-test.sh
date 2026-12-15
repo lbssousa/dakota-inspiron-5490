@@ -1,18 +1,18 @@
 #!/usr/bin/bash
-# Exercises yubikey-manage (the `ujust yubikey-*` recipes) inside the built
+# Exercises security-key-manage (the `ujust security-key-*` recipes) inside the built
 # image, with the security key stubbed: fido2-token, fido2-assert, pamu2fcfg,
 # `ssh-keygen -K` and the OpenPGP card (`gpg --card-status`). gpg, ssh, python3
 # and gum's callers are the image's own. PAM files, keys and keyrings live in a
 # temporary directory; nothing on the image is changed. CI runs it as:
 #
 #   podman run --rm --network none -v "$PWD/tests:/tests:ro" \
-#     --entrypoint /usr/bin/bash <image> /tests/yubikey-manage-test.sh
+#     --entrypoint /usr/bin/bash <image> /tests/security-key-manage-test.sh
 # check takes its condition in single quotes, evaluated later; the card URL
 # is written escaped, as gpg prints it.
 # shellcheck disable=SC2016,SC2028,SC2034
 set -uo pipefail
-script=${YUBIKEY_MANAGE:-/usr/libexec/dakota-inspiron-5490/yubikey-manage}
-justfile=${YUBIKEY_JUSTFILE:-/usr/share/ublue-os/just/60-custom.just}
+script=${SECURITY_KEY_MANAGE:-/usr/libexec/dakota-inspiron-5490/security-key-manage}
+justfile=${SECURITY_KEY_JUSTFILE:-/usr/share/ublue-os/just/60-custom.just}
 T=$(mktemp -d)
 export HOME=$T/home USER=tester XDG_RUNTIME_DIR=$T/run
 mkdir -p "$HOME" "$XDG_RUNTIME_DIR" "$T/stubs" "$T/etc" "$T/lib"
@@ -59,7 +59,7 @@ tty_run() { script -qec "$(printf '%q ' "$@")" /dev/null </dev/null; }
 
 # ---- U2F ----
 # Dakota's own PAM files, from the image, in a temporary directory.
-export YUBIKEY_TEST=1 YUBIKEY_PAM_DIRS="$T/etc $T/lib" YUBIKEY_POLKIT_DROPIN="$T/systemd/polkit-agent-helper@.service.d/yubikey-u2f.conf"
+export SECURITY_KEY_TEST=1 SECURITY_KEY_PAM_DIRS="$T/etc $T/lib" SECURITY_KEY_POLKIT_DROPIN="$T/systemd/polkit-agent-helper@.service.d/security-key-u2f.conf"
 cp /etc/pam.d/sudo /etc/pam.d/system-auth "$T/etc/"
 cp /usr/lib/pam.d/polkit-1 "$T/lib/"
 cp "$T/etc/system-auth" "$T/system-auth.orig"
@@ -67,15 +67,15 @@ authfile=$HOME/.config/Yubico/u2f_keys
 : >"$T/key-handles"
 
 out=$("$script" u2f status 2>&1)
-check '[[ $out == *"yubikey-u2f enable"* ]]' "status on stock Dakota says how to turn it on: $out"
+check '[[ $out == *"security-key-u2f enable"* ]]' "status on stock Dakota says how to turn it on: $out"
 
 # enable, then register when it offers to.
 echo H1 >"$T/next-handle"
 out=$(tty_run "$script" u2f enable 2>&1)
 check '[[ $(grep -A1 pam_fprintd.so "$T/etc/system-auth" | tail -n1) == "auth        sufficient    pam_u2f.so cue nouserok" ]]' "enable adds pam_u2f right after the fingerprint: $out"
 check '[[ $(grep -c pam_u2f "$T/etc/system-auth") == 1 ]] && diff <(grep -v pam_u2f "$T/etc/system-auth") "$T/system-auth.orig" >/dev/null' "and changes nothing else"
-check 'grep -qx "PrivateDevices=no" "$YUBIKEY_POLKIT_DROPIN" && grep -qx "DeviceAllow=char-hidraw rw" "$YUBIKEY_POLKIT_DROPIN"' "enable writes polkit's sandbox drop-in"
-check 'ls "$T/etc"/system-auth.yubikey-* >/dev/null 2>&1' "enable backs system-auth up"
+check 'grep -qx "PrivateDevices=no" "$SECURITY_KEY_POLKIT_DROPIN" && grep -qx "DeviceAllow=char-hidraw rw" "$SECURITY_KEY_POLKIT_DROPIN"' "enable writes polkit's sandbox drop-in"
+check 'ls "$T/etc"/system-auth.security-key-* >/dev/null 2>&1' "enable backs system-auth up"
 check '[[ $(<"$authfile") == "tester:H1,PUBKEYH1,es256,+presence" && $(stat -c %a "$authfile") == 600 ]]' "enable offers to register, which writes the user's line, 0600: $out"
 
 out=$("$script" u2f status 2>&1)
@@ -98,7 +98,7 @@ out=$(GUM_CHOOSE="(the key plugged in)" tty_run "$script" u2f remove 2>&1)
 check '[[ $(grep ^tester: "$authfile") == "tester:H1,PUBKEYH1,es256,+presence" ]]' "remove marks the key plugged in and drops the one picked: $out"
 
 out=$(tty_run "$script" u2f pin-on 2>&1)
-check 'grep -qx "auth sufficient pam_u2f.so cue nouserok userpresence=1 pinverification=1" "$T/etc/system-auth" && ls "$T/etc"/system-auth.yubikey-* >/dev/null' "pin-on sets the options on system-auth's line, with a backup: $out"
+check 'grep -qx "auth sufficient pam_u2f.so cue nouserok userpresence=1 pinverification=1" "$T/etc/system-auth" && ls "$T/etc"/system-auth.security-key-* >/dev/null' "pin-on sets the options on system-auth's line, with a backup: $out"
 out=$("$script" u2f status 2>&1)
 check '[[ $out == *"ask for the key'"'"'s PIN"* ]]' "status sees the PIN on"
 out=$(tty_run "$script" u2f pin-off 2>&1)
@@ -122,9 +122,22 @@ sed -i '/pam_u2f/i # BEGIN yubikey pam_u2f (playbooks/dakota/yubikey.yml)' "$T/e
 sed -i '/pam_u2f/a # END yubikey pam_u2f (playbooks/dakota/yubikey.yml)' "$T/etc/system-auth"
 printf 'auth sufficient pam_u2f.so cue\n' >>"$T/etc/sudo"
 out=$(tty_run "$script" u2f disable 2>&1)
-check 'diff "$T/etc/system-auth" "$T/system-auth.orig" >/dev/null && ! grep -q pam_u2f "$T/etc/sudo" && [[ ! -e $YUBIKEY_POLKIT_DROPIN && -s $authfile ]]' "disable restores system-auth, cleans sudo, drops the drop-in, keeps the keys: $out"
+check 'diff "$T/etc/system-auth" "$T/system-auth.orig" >/dev/null && ! grep -q pam_u2f "$T/etc/sudo" && [[ ! -e $SECURITY_KEY_POLKIT_DROPIN && -s $authfile ]]' "disable restores system-auth, cleans sudo, drops the drop-in, keeps the keys: $out"
 out=$(tty_run "$script" u2f disable 2>&1)
 check '[[ $out == *"already off"* ]]' "disable twice: $out"
+
+# The drop-in under its old name (yubikey-u2f, bluefin-initial-setup's
+# yubikey-setup-pam): enable renames it, disable removes it.
+old_dropin=${SECURITY_KEY_POLKIT_DROPIN%/*}/yubikey-u2f.conf
+echo old >"$old_dropin"
+out=$(tty_run "$script" u2f disable 2>&1)
+check '[[ ! -e $old_dropin && $out == *"yubikey-u2f.conf"* ]]' "disable removes the drop-in under its old name: $out"
+echo old >"$old_dropin"
+out=$(GUM_CONFIRM=1 tty_run "$script" u2f enable noregister 2>&1)
+check '[[ $out == *"moves from"* && -e $old_dropin && ! -e $SECURITY_KEY_POLKIT_DROPIN ]]' "enable offers to rename the old drop-in, and stops on no: $out"
+out=$(tty_run "$script" u2f enable noregister 2>&1)
+check '[[ ! -e $old_dropin && $out == *"On."* ]] && grep -qx "PrivateDevices=no" "$SECURITY_KEY_POLKIT_DROPIN"' "enable renames it: $out"
+tty_run "$script" u2f disable >/dev/null 2>&1
 
 out=$(GUM_CONFIRM=1 tty_run "$script" u2f register 2>&1)
 check '[[ $out == *"don'"'"'t ask for a key yet"* ]] && ! grep -q pam_u2f "$T/etc/system-auth"' "register offers to turn it on first, and stops on no: $out"
@@ -142,7 +155,7 @@ out=$(GUM_INPUT=30 tty_run "$script" ssh import 2>&1)
 check '[[ -f $HOME/.ssh/id_ed25519_sk_rk_github.com && -f $HOME/.ssh/id_ed25519_sk_rk_github.com.pub && $(stat -c %a $HOME/.ssh/id_ed25519_sk_rk_github.com) == 600 ]]' "import installs the github.com pair: $out"
 check '[[ -f $HOME/.ssh/id_ed25519_sk_rk && $(head -n1 $HOME/.ssh/config) == "Include config.d/*.conf" && $(grep -c ServerAliveInterval $HOME/.ssh/config) == 1 ]]' "the key with no application too, Include on top of the config"
 conf=$HOME/.ssh/config.d/github.com.conf
-check 'grep -qx "    IdentityFile ~/.ssh/id_ed25519_sk_rk_github.com" "$conf" && grep -qx "    User git" "$conf" && grep -qx "    ControlPersist 30m" "$conf" && [[ -d $HOME/.ssh/yubikey/control ]]' "github.com set up, connections reused 30m"
+check 'grep -qx "    IdentityFile ~/.ssh/id_ed25519_sk_rk_github.com" "$conf" && grep -qx "    User git" "$conf" && grep -qx "    ControlPersist 30m" "$conf" && [[ -d $HOME/.ssh/security-key/control ]]' "github.com set up, connections reused 30m"
 check 'ssh -G -F "$HOME/.ssh/config" github.com | grep -qi "^identitiesonly yes"' "ssh reads the setup for github.com"
 
 echo keep >"$HOME/.ssh/id_ed25519_sk_rk_github.com.pub.keep"
@@ -159,6 +172,15 @@ echo "# my edit" >>"$conf"
 out=$("$script" ssh status 2>&1)
 check '[[ $out == *"set up by hand"* ]]' "a hand-edited host file is left alone: $out"
 sed -i '/# my edit/d' "$conf"
+
+# A host file written while the recipe was called yubikey-ssh is still ours.
+out=$(GUM_INPUT=30 GUM_CHOOSE=github tty_run "$script" ssh host 2>&1)
+cp "$conf" "$T/github.conf.new"
+sed -i -e '1s/security-key-ssh/yubikey-ssh/' -e 's|/security-key/control/|/yubikey/control/|' "$conf"
+out=$("$script" ssh status 2>&1)
+check 'grep -q "/yubikey/control/" "$conf" && [[ $out == *"ssh:github.com → github.com"* && $out != *"set up by hand"* ]]' "a host file from yubikey-ssh is recognised: $out"
+out=$(GUM_INPUT=30 GUM_CHOOSE=github tty_run "$script" ssh host 2>&1)
+check 'diff "$conf" "$T/github.conf.new" >/dev/null' "host rewrites it under the new name: $out"
 
 out=$(GUM_CHOOSE=github tty_run "$script" ssh remove 2>&1)
 check '[[ ! -e $HOME/.ssh/id_ed25519_sk_rk_github.com && ! -e $conf && -f $HOME/.ssh/id_ed25519_sk_rk ]]' "remove deletes the copy and its host file: $out"
@@ -194,7 +216,7 @@ check '[[ $out == *"Holder:      Card Owner"* && $out == *"http://127.0.0.1:8765
 out=$(tty_run "$script" gpg import 2>&1)
 check '$real_gpg --list-keys --with-colons "$fpr" | grep -q "^pub:[^:]*:[^:]*:[^:]*:[^:]*:[^:]*:[^:]*:[^:]*:u:"' "import brings the key in and trusts it: $out"
 check '[[ $(git config --global user.signingkey) == "$fpr" && $(git config --global commit.gpgsign) == true ]]' "git signs with it"
-check '! ls $XDG_RUNTIME_DIR/yubikey-gpg.* >/dev/null 2>&1' "the staging keyring is gone"
+check '! ls $XDG_RUNTIME_DIR/security-key-gpg.* >/dev/null 2>&1' "the staging keyring is gone"
 out=$(tty_run "$script" gpg status 2>&1)
 check '[[ $out == *"ultimately trusted"* ]]' "status sees it trusted: $out"
 gpg --homedir "$src" --batch --armor --export-secret-keys "$fpr" 2>/dev/null | $real_gpg --batch --import >/dev/null 2>&1
@@ -207,12 +229,12 @@ kill $server
 
 # The recipes reach the script.
 out=$(just --justfile "$justfile" --list 2>&1)
-check '[[ $out == *yubikey-u2f* && $out == *yubikey-gpg* && $out == *yubikey-ssh* ]]' "ujust lists the recipes"
-out=$(just --justfile "$justfile" yubikey-ssh status 2>&1)
-check '[[ $out == *"Resident SSH keys"* ]]' "ujust yubikey-ssh status runs the script: $out"
+check '[[ $out == *security-key-u2f* && $out == *security-key-gpg* && $out == *security-key-ssh* ]]' "ujust lists the recipes"
+out=$(just --justfile "$justfile" security-key-ssh status 2>&1)
+check '[[ $out == *"Resident SSH keys"* ]]' "ujust security-key-ssh status runs the script: $out"
 
 out=$("$script" nope 2>&1); rc=$?
-check '[[ $rc == 2 && $out == *"usage: yubikey-manage u2f"* ]]' "usage on a wrong section"
+check '[[ $rc == 2 && $out == *"usage: security-key-manage u2f"* ]]' "usage on a wrong section"
 out=$("$script" u2f register 2>&1 </dev/null); rc=$?
 check '[[ $rc != 0 && $out == *"interactive terminal"* ]]' "actions need a terminal"
 

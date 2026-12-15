@@ -1,21 +1,21 @@
 #!/usr/bin/bash
-# Manages a YubiKey (or another FIDO2 / OpenPGP card security key) for the
-# `ujust yubikey-*` recipes, as the logged-in user. It drives the same tools a
+# Manages a FIDO2 / OpenPGP card security key (YubiKey, Nitrokey, …) for the
+# `ujust security-key-*` recipes, as the logged-in user. It drives the same tools a
 # terminal would: pamu2fcfg, fido2-token, fido2-assert, gpg and ssh-keygen,
 # and asks with gum. Ported from lbssousa/security-key-omarchy (the Omarchy
 # shell overlay) and lbssousa/omarchy-yubikey:
 #
-#   yubikey-manage u2f [status|enable|disable|register|remove|pin-on|pin-off]
+#   security-key-manage u2f [status|enable|disable|register|remove|pin-on|pin-off]
 #       Signing in with the key (pam_u2f) for sudo, polkit and the console,
 #       which Dakota all sends through /etc/pam.d/system-auth: turn it on or
 #       off (the PAM line and polkit's sandbox drop-in, through sudo),
 #       register the key plugged in, remove one, and whether they ask for its
 #       PIN along with the touch.
-#   yubikey-manage gpg [status|import|trust|remove]
+#   security-key-manage gpg [status|import|trust|remove]
 #       The OpenPGP key on the card: import (or update) its public key from the
 #       card's URL or a keyserver, link it to the card, trust it, take it out
 #       of the keyring again.
-#   yubikey-manage ssh [status|import|host|remove]
+#   security-key-manage ssh [status|import|host|remove]
 #       Resident SSH keys: copy them into ~/.ssh with `ssh-keygen -K`, never
 #       over a file already there, and set up the git host a key names.
 #
@@ -27,23 +27,26 @@ set -euo pipefail
 
 # Overridable for tests only.
 # shellcheck disable=SC2206
-pam_dirs=(${YUBIKEY_PAM_DIRS:-/etc/pam.d /usr/lib/pam.d})
-ssh_dir="${YUBIKEY_SSH_DIR:-$HOME/.ssh}"
+pam_dirs=(${SECURITY_KEY_PAM_DIRS:-/etc/pam.d /usr/lib/pam.d})
+ssh_dir="${SECURITY_KEY_SSH_DIR:-$HOME/.ssh}"
 # pam_u2f's own default, when its line has no authfile=. pam_u2f runs as
 # root (sudo) or in polkit's helper, where XDG_CONFIG_HOME isn't the user's,
 # so it's always under $HOME.
-own_authfile="${YUBIKEY_AUTHFILE:-$HOME/.config/Yubico/u2f_keys}"
+own_authfile="${SECURITY_KEY_AUTHFILE:-$HOME/.config/Yubico/u2f_keys}"
 user="${USER:-$(id -un)}"
 # polkit runs PAM in polkit-agent-helper@.service, whose sandbox hides the
 # key's /dev/hidraw* node and $HOME; this drop-in opens what pam_u2f needs.
-# Same file bluefin-initial-setup's yubikey-setup-pam writes.
-polkit_dropin="${YUBIKEY_POLKIT_DROPIN:-/etc/systemd/system/polkit-agent-helper@.service.d/yubikey-u2f.conf}"
+polkit_dropin="${SECURITY_KEY_POLKIT_DROPIN:-/etc/systemd/system/polkit-agent-helper@.service.d/security-key-u2f.conf}"
+# The same drop-in under the name the recipe (then yubikey-u2f) and
+# bluefin-initial-setup's yubikey-setup-pam gave it: still works, `enable`
+# renames it and `disable` removes it.
+old_polkit_dropin="${polkit_dropin%/*}/yubikey-u2f.conf"
 # The line `enable` adds: a touch of a registered key is enough, and without
 # a key file (nouserok) PAM goes on to the password.
 u2f_pam_line="auth        sufficient    pam_u2f.so cue nouserok"
 # Tests run as an ordinary user on files in a temporary directory: no sudo,
 # no systemctl, and PAM files outside /etc.
-testing="${YUBIKEY_TEST:-}"
+testing="${SECURITY_KEY_TEST:-}"
 
 say() { gum style "$*"; }
 note() { gum style --foreground 245 "$*"; }
@@ -62,7 +65,7 @@ as_root() {
 
 # Replaces a root-owned file with <tmp>, keeping a timestamped backup next to it.
 install_root_file() { # tmp file
-    as_root cp -a "$2" "$2.yubikey-$(date +%Y%m%d%H%M%S)"
+    as_root cp -a "$2" "$2.security-key-$(date +%Y%m%d%H%M%S)"
     as_root install -m 0644 "$1" "$2"
 }
 
@@ -235,7 +238,7 @@ u2f_status() {
     IFS=$'\t' read -r kind path < <(u2f_target)
     case $kind in
     own) say "sudo and polkit accept a registered key ($path)." ;;
-    none) warn "sudo and polkit don't ask for a key yet: turn it on with 'ujust yubikey-u2f enable'." ;;
+    none) warn "sudo and polkit don't ask for a key yet: turn it on with 'ujust security-key-u2f enable'." ;;
     other) warn "sudo and polkit read $path, which only an administrator can change." ;;
     mixed) warn "sudo and polkit read keys from different files." ;;
     esac
@@ -246,7 +249,11 @@ u2f_status() {
     mixed) warn "Only some of them ask for the key's PIN." ;;
     esac
     if [[ -n $mode && ! -f $polkit_dropin ]]; then
-        warn "polkit's helper can't reach the key from its sandbox: 'ujust yubikey-u2f enable' fixes that."
+        if [[ -f $old_polkit_dropin ]]; then
+            say "polkit's sandbox drop-in has its old name ($old_polkit_dropin): 'ujust security-key-u2f enable' renames it."
+        else
+            warn "polkit's helper can't reach the key from its sandbox: 'ujust security-key-u2f enable' fixes that."
+        fi
     fi
     local -a creds
     mapfile -t creds < <(u2f_credentials)
@@ -329,7 +336,7 @@ u2f_pin() {
     local want=$1 file n line device
     local -a lines
     mapfile -t lines < <(u2f_lines)
-    ((${#lines[@]})) || die "sudo and polkit don't use pam_u2f: turn it on with 'ujust yubikey-u2f enable'."
+    ((${#lines[@]})) || die "sudo and polkit don't use pam_u2f: turn it on with 'ujust security-key-u2f enable'."
     if [[ $want == on ]]; then
         device=$(fido_device) || die "Plug in the security key, to check it has a PIN."
         has_pin "$device" || die "This key has no PIN, so it could never sign in: set one first (fido2-token -S $device)."
@@ -376,8 +383,8 @@ pam_u2f_installed() {
 
 polkit_dropin_text() {
     cat <<'EOF'
-# Written by ujust yubikey-u2f (dakota-inspiron-5490): lets pam_u2f in
-# polkit's PAM helper reach the security key. 'ujust yubikey-u2f disable'
+# Written by ujust security-key-u2f (dakota-inspiron-5490): lets pam_u2f in
+# polkit's PAM helper reach the security key. 'ujust security-key-u2f disable'
 # removes it.
 [Service]
 PrivateDevices=no
@@ -420,7 +427,11 @@ u2f_enable() {
     fi
     say "This turns on signing in with a touch of a registered key, for everyone on this machine:"
     ((need_line)) && note "  • $file gets \"auth sufficient pam_u2f.so cue nouserok\" $([[ $where == after ]] && echo "after the fingerprint, " )before the password. sudo, polkit (pkexec, run0) and the console take the key; GDM's login and lock screens don't. Without a registered key, the password works as before."
-    ((need_dropin)) && note "  • polkit's PAM helper may reach the key: its sandbox opens hidraw devices and a read-only \$HOME ($polkit_dropin)."
+    if ((need_dropin)) && [[ -f $old_polkit_dropin ]]; then
+        note "  • polkit's sandbox drop-in moves from $old_polkit_dropin to $polkit_dropin."
+    elif ((need_dropin)); then
+        note "  • polkit's PAM helper may reach the key: its sandbox opens hidraw devices and a read-only \$HOME ($polkit_dropin)."
+    fi
     say "Keep a root shell open until you've checked sudo still works."
     confirm "Turn it on?" || return 0
     local tmp
@@ -436,6 +447,7 @@ u2f_enable() {
         polkit_dropin_text >"$tmp"
         as_root install -D -m 0644 "$tmp" "$polkit_dropin"
         rm -f "$tmp"
+        [[ ! -f $old_polkit_dropin ]] || as_root rm -f "$old_polkit_dropin"
         reload_systemd
     fi
     [[ -n $(u2f_lines) ]] || die "sudo and polkit still don't reach pam_u2f: check that they include system-auth."
@@ -451,11 +463,16 @@ u2f_enable() {
 u2f_disable() {
     local -a lines
     mapfile -t lines < <(u2f_lines)
-    if ((${#lines[@]} == 0)) && [[ ! -f $polkit_dropin ]]; then
+    local file
+    local -a dropins=()
+    for file in "$polkit_dropin" "$old_polkit_dropin"; do
+        [[ ! -f $file ]] || dropins+=("$file")
+    done
+    if ((${#lines[@]} == 0 && ${#dropins[@]} == 0)); then
         ok "Signing in with the key is already off."
         return 0
     fi
-    local entry file n line
+    local entry n line
     for entry in "${lines[@]}"; do
         IFS=$'\t' read -r file n line <<<"$entry"
         [[ $file == /etc/* || -n $testing ]] || die "$file is part of the image; take pam_u2f out of it by hand."
@@ -465,7 +482,9 @@ u2f_disable() {
         IFS=$'\t' read -r file n line <<<"$entry"
         note "  • $file, line $n: $line"
     done
-    [[ -f $polkit_dropin ]] && note "  • $polkit_dropin"
+    for file in "${dropins[@]}"; do
+        note "  • $file"
+    done
     confirm "Turn it off?" || return 0
     local -A by_file=()
     for entry in "${lines[@]}"; do
@@ -483,8 +502,8 @@ u2f_disable() {
         install_root_file "$tmp" "$file"
         rm -f "$tmp"
     done
-    if [[ -f $polkit_dropin ]]; then
-        as_root rm -f "$polkit_dropin"
+    if ((${#dropins[@]})); then
+        as_root rm -f "${dropins[@]}"
         reload_systemd
     fi
     ok "Off."
@@ -565,7 +584,7 @@ gpg_import() {
     ((rc != 1)) || die "No OpenPGP card found. Plug in the key."
     ((rc != 2)) || die "The card holds no OpenPGP key."
     local stage
-    stage=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/yubikey-gpg.XXXXXX")
+    stage=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/security-key-gpg.XXXXXX")
     chmod 700 "$stage"
     # Actions run in a subshell of their own (see "run" below).
     # shellcheck disable=SC2064
@@ -652,8 +671,11 @@ gpg_remove() {
 # -- resident SSH keys ---------------------------------------------------------
 
 resident_re='^id_(ed25519_sk|ecdsa_sk)_rk(_[A-Za-z0-9._@:-]+)?$'
-marker="# Written by ujust yubikey-ssh (dakota-inspiron-5490); remove this line to keep your edits."
-control_dir="yubikey/control"
+marker="# Written by ujust security-key-ssh (dakota-inspiron-5490); remove this line to keep your edits."
+# What the recipe wrote while it was called yubikey-ssh; still ours.
+old_marker="# Written by ujust yubikey-ssh (dakota-inspiron-5490); remove this line to keep your edits."
+control_dir="security-key/control"
+old_control_dir="yubikey/control"
 
 # A resident key's application, read from its public key (the comment can be
 # edited), and the git host it names: "application<TAB>login<TAB>host<TAB>port",
@@ -728,10 +750,12 @@ drop_in_text() { # login host port minutes names...
 # also drop_login, drop_port, drop_minutes and drop_names. Not to be called in
 # a command substitution, which would lose them.
 drop_in_state() {
-    local host=$1 path="$ssh_dir/config.d/$1.conf" line
+    local host=$1 path="$ssh_dir/config.d/$1.conf" line first
     drop_state="" drop_login="" drop_port="" drop_minutes=0 drop_names=()
     [[ -e $path || -L $path ]] || { drop_state=missing; return 0; }
-    [[ -f $path && ! -L $path && $(head -n1 "$path") == "$marker" ]] || { drop_state=foreign; return 0; }
+    [[ -f $path && ! -L $path ]] || { drop_state=foreign; return 0; }
+    first=$(head -n1 "$path")
+    [[ $first == "$marker" || $first == "$old_marker" ]] || { drop_state=foreign; return 0; }
     while IFS= read -r line; do
         case $line in
         "    User "*) drop_login=${line#    User } ;;
@@ -740,7 +764,13 @@ drop_in_state() {
         "    ControlPersist "*[0-9]m) drop_minutes=${line#    ControlPersist }; drop_minutes=${drop_minutes%m} ;;
         esac
     done <"$path"
-    if [[ -n $drop_login && $(drop_in_text "$drop_login" "$host" "$drop_port" "$drop_minutes" "${drop_names[@]}") == "$(<"$path")" ]]; then
+    local want=""
+    [[ -z $drop_login ]] || want=$(drop_in_text "$drop_login" "$host" "$drop_port" "$drop_minutes" "${drop_names[@]}")
+    if [[ $first == "$old_marker" ]]; then # as written under the old name
+        want=${want/#"$marker"/"$old_marker"}
+        want=${want//"/$control_dir/"/"/$old_control_dir/"}
+    fi
+    if [[ -n $drop_login && $want == "$(<"$path")" ]]; then
         drop_state=ours
     else
         drop_state=edited
@@ -847,7 +877,7 @@ ssh_status() {
 ssh_import() {
     fido_device >/dev/null || die "Plug in the security key first."
     local work
-    work=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/yubikey-ssh.XXXXXX")
+    work=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/security-key-ssh.XXXXXX")
     chmod 700 "$work"
     # shellcheck disable=SC2064
     trap "rm -rf '$work'" EXIT
@@ -975,7 +1005,7 @@ menu() { # section
 }
 
 usage() {
-    sed -n '/^#   yubikey-manage/p' "$0" | sed 's/^#   /usage: /' >&2
+    sed -n '/^#   security-key-manage/p' "$0" | sed 's/^#   /usage: /' >&2
     exit 2
 }
 
