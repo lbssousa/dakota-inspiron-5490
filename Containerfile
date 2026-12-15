@@ -60,7 +60,7 @@ ARG PAM_U2F_REPO=https://github.com/Yubico/pam-u2f.git
 ARG PAM_U2F_REF=pam_u2f-1.4.0
 
 # OpenSSH, rebuilt with files/openssh-askpass-notify.patch. The base
-# image's ssh is plain upstream 10.6p1; the patch makes notify_start()
+# image's ssh is plain upstream 10.6p2; the patch makes notify_start()
 # (the "Confirm user presence for key ..." request for FIDO keys) honour
 # SSH_ASKPASS_REQUIRE the way read_passphrase() already does, so with
 # SSH_ASKPASS_REQUIRE=prefer the touch request goes to the askpass dialog
@@ -69,8 +69,8 @@ ARG PAM_U2F_REF=pam_u2f-1.4.0
 # base image's: openssh-probe fails the build when it doesn't, so a base
 # bump that moves to a new OpenSSH needs this pin (and the checksum)
 # bumped with it rather than silently downgrading ssh.
-ARG OPENSSH_VERSION=10.6p1
-ARG OPENSSH_SHA256=a9dc9565dffe8640f64d863cd29a32bc4a3dbdec0566a7fc44c5d6ee767d5f39
+ARG OPENSSH_VERSION=10.6p2
+ARG OPENSSH_SHA256=9ae44872090cf2f06b3cf9ff147e7f16f309671340763ed2f99248398ae29d5b
 
 # GCR's ssh-agent wrapper (gcr-ssh-agent) and askpass (gcr4-ssh-askpass),
 # rebuilt with files/gcr-ssh-agent-fido-prompts.patch so FIDO ("sk") keys
