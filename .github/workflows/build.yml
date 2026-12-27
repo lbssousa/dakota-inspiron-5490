@@ -67,7 +67,7 @@ jobs:
             tag_suffix: "-gaming"
             base_arg_name: BASE_IMAGE_GAMING
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Which stream tag this run publishes. Derived from the ref, not
       # hardcoded, so the same workflow file works unchanged on both

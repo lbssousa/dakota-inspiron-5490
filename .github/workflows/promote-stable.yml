@@ -43,7 +43,7 @@ jobs:
           - variant: gaming
             tag_suffix: "-gaming"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # cosign (via go-containerregistry) reads ~/.docker/config.json
       # for registry credentials, same as build.yml's own login step —
