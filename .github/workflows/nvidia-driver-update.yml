@@ -38,7 +38,7 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # Which token pushes the bump branch is also what decides
           # whether build.yml runs on the resulting PR — see the note at
