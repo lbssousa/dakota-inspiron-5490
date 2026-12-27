@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.29
 #
 # Custom Dakota image for one specific notebook, the Dell Inspiron 14
 # 5490 (regulatory model P116G): proprietary NVIDIA driver on the legacy
