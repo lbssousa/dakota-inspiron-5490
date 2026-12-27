@@ -24,10 +24,13 @@ check() { if eval "$1"; then pass "$2"; else fail "$2"; fi; }
 
 stub() { printf '#!/usr/bin/bash\n%s\n' "$2" >"$T/stubs/$1"; chmod +x "$T/stubs/$1"; }
 # gum: confirm answers $GUM_CONFIRM (0 = yes), choose picks the first option
-# matching $GUM_CHOOSE, input prints $GUM_INPUT, style prints its text.
+# matching $GUM_CHOOSE, input prints $GUM_INPUT, style prints its text. When
+# $GUM_ONCE names a file, choose removes it, and cancels once it's gone: that
+# leaves a menu.
 stub gum 'case $1 in
 confirm) exit "${GUM_CONFIRM:-0}" ;;
-choose) shift; while [[ $1 == --* ]]; do shift 2; done
+choose) [[ -z ${GUM_ONCE:-} ]] || rm "$GUM_ONCE" 2>/dev/null || exit 1
+  shift; while [[ $1 == --* ]]; do shift 2; done
   for o in "$@"; do [[ $o == *"${GUM_CHOOSE:-}"* ]] && { echo "$o"; exit 0; }; done; exit 1 ;;
 input) echo "${GUM_INPUT:-0}" ;;
 style) shift; while [[ $1 == --* ]]; do [[ $1 == --bold ]] && shift || shift 2; done; echo "$*" ;;
@@ -136,7 +139,28 @@ echo old >"$old_dropin"
 out=$(GUM_CONFIRM=1 tty_run "$script" u2f enable noregister 2>&1)
 check '[[ $out == *"moves from"* && -e $old_dropin && ! -e $SECURITY_KEY_POLKIT_DROPIN ]]' "enable offers to rename the old drop-in, and stops on no: $out"
 out=$(tty_run "$script" u2f enable noregister 2>&1)
-check '[[ ! -e $old_dropin && $out == *"On."* ]] && grep -qx "PrivateDevices=no" "$SECURITY_KEY_POLKIT_DROPIN"' "enable renames it: $out"
+check '[[ $(<"$SECURITY_KEY_POLKIT_DROPIN") == old && ! -e $old_dropin && $out == *"On."* ]]' "enable renames it: $out"
+tty_run "$script" u2f disable >/dev/null 2>&1
+
+# Renaming keeps what an administrator added to it.
+printf '# Written by ujust yubikey-u2f (x)\n[Service]\nPrivateDevices=no\nDeviceAllow=/dev/mine rw\n' >"$old_dropin"
+sed 's/yubikey-u2f/security-key-u2f/' "$old_dropin" >"$T/dropin.want"
+out=$(tty_run "$script" u2f enable noregister 2>&1)
+check '[[ ! -e $old_dropin ]] && diff "$T/dropin.want" "$SECURITY_KEY_POLKIT_DROPIN"' "renaming keeps local edits: $out"
+tty_run "$script" u2f disable >/dev/null 2>&1
+
+# From the menu, a failed rename or write is reported and loses nothing.
+for tool in mv install; do
+    stub "$tool" "[[ \${*: -1} == *security-key-u2f.conf ]] && exit 1; exec /usr/bin/$tool \"\$@\""
+done
+echo old >"$old_dropin"; touch "$T/once"
+out=$(GUM_ONCE=$T/once GUM_CHOOSE="Turn on" tty_run "$script" u2f 2>&1)
+check '[[ ! -e $T/once && $(<"$old_dropin") == old && ! -e $SECURITY_KEY_POLKIT_DROPIN && $out == *"Couldn'"'"'t rename"* && $out != *"On. Check"* ]]' "a failed rename keeps the old drop-in: $out"
+tty_run "$script" u2f disable >/dev/null 2>&1
+touch "$T/once"
+out=$(GUM_ONCE=$T/once GUM_CHOOSE="Turn on" tty_run "$script" u2f 2>&1)
+check '[[ ! -e $T/once && $out == *"Couldn'"'"'t write"* && $out != *"On. Check"* ]]' "a failed write isn't reported as on: $out"
+rm "$T/stubs/mv" "$T/stubs/install"
 tty_run "$script" u2f disable >/dev/null 2>&1
 
 out=$(GUM_CONFIRM=1 tty_run "$script" u2f register 2>&1)
@@ -155,8 +179,11 @@ out=$(GUM_INPUT=30 tty_run "$script" ssh import 2>&1)
 check '[[ -f $HOME/.ssh/id_ed25519_sk_rk_github.com && -f $HOME/.ssh/id_ed25519_sk_rk_github.com.pub && $(stat -c %a $HOME/.ssh/id_ed25519_sk_rk_github.com) == 600 ]]' "import installs the github.com pair: $out"
 check '[[ -f $HOME/.ssh/id_ed25519_sk_rk && $(head -n1 $HOME/.ssh/config) == "Include config.d/*.conf" && $(grep -c ServerAliveInterval $HOME/.ssh/config) == 1 ]]' "the key with no application too, Include on top of the config"
 conf=$HOME/.ssh/config.d/github.com.conf
-check 'grep -qx "    IdentityFile ~/.ssh/id_ed25519_sk_rk_github.com" "$conf" && grep -qx "    User git" "$conf" && grep -qx "    ControlPersist 30m" "$conf" && [[ -d $HOME/.ssh/security-key/control ]]' "github.com set up, connections reused 30m"
+check 'grep -qx "    IdentityFile ~/.ssh/id_ed25519_sk_rk_github.com" "$conf" && grep -qx "    User git" "$conf" && grep -qx "    ControlPersist 30m" "$conf" && [[ -d $HOME/.ssh/sk && $(stat -c %a "$HOME/.ssh/sk") == 700 ]]' "github.com set up, connections reused 30m"
 check 'ssh -G -F "$HOME/.ssh/config" github.com | grep -qi "^identitiesonly yes"' "ssh reads the setup for github.com"
+# The longest path ssh binds: ControlPath plus a 17 character suffix, in 107.
+# The home is 35 characters long here, well over what login names give.
+check 'p=$(sed -n "s|^    ControlPath ~||p" "$conf"); p=${p/\%C/$(printf %040d 0)}; [[ -n $p ]] && ((35 + ${#p} + 17 <= 107))' "the ControlPath fits a Unix socket with a long home"
 
 echo keep >"$HOME/.ssh/id_ed25519_sk_rk_github.com.pub.keep"
 out=$(tty_run "$script" ssh import 2>&1)
@@ -173,10 +200,17 @@ out=$("$script" ssh status 2>&1)
 check '[[ $out == *"set up by hand"* ]]' "a hand-edited host file is left alone: $out"
 sed -i '/# my edit/d' "$conf"
 
+# An unreadable host file is somebody else's, not a reason to stop. (The
+# tests may run as root, who can read anything: head fails instead.)
+stub head "[[ \${*: -1} == *github.com.conf ]] && exit 1; exec /usr/bin/head \"\$@\""
+out=$("$script" ssh status 2>&1); rc=$?
+check '[[ $rc == 0 && $out == *"github.com set up by hand"* ]]' "an unreadable host file doesn't end status: $out"
+rm "$T/stubs/head"
+
 # A host file written while the recipe was called yubikey-ssh is still ours.
 out=$(GUM_INPUT=30 GUM_CHOOSE=github tty_run "$script" ssh host 2>&1)
 cp "$conf" "$T/github.conf.new"
-sed -i -e '1s/security-key-ssh/yubikey-ssh/' -e 's|/security-key/control/|/yubikey/control/|' "$conf"
+sed -i -e '1s/security-key-ssh/yubikey-ssh/' -e 's|/sk/|/yubikey/control/|' "$conf"
 out=$("$script" ssh status 2>&1)
 check 'grep -q "/yubikey/control/" "$conf" && [[ $out == *"ssh:github.com → github.com"* && $out != *"set up by hand"* ]]' "a host file from yubikey-ssh is recognised: $out"
 out=$(GUM_INPUT=30 GUM_CHOOSE=github tty_run "$script" ssh host 2>&1)

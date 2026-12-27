@@ -443,11 +443,18 @@ u2f_enable() {
         rm -f "$tmp"
     fi
     if ((need_dropin)); then
-        tmp=$(mktemp)
-        polkit_dropin_text >"$tmp"
-        as_root install -D -m 0644 "$tmp" "$polkit_dropin"
-        rm -f "$tmp"
-        [[ ! -f $old_polkit_dropin ]] || as_root rm -f "$old_polkit_dropin"
+        # From the menu, set -e is off in here (see "run"): check each step.
+        if [[ -f $old_polkit_dropin ]]; then
+            # Moved, not rewritten: an administrator may have edited it. Only
+            # the recipe's name in its header comment changes.
+            as_root mv "$old_polkit_dropin" "$polkit_dropin" || die "Couldn't rename $old_polkit_dropin; it's still in place."
+            as_root sed -i '/^#/s/ujust yubikey-u2f/ujust security-key-u2f/g' "$polkit_dropin" || true
+        else
+            tmp=$(mktemp)
+            polkit_dropin_text >"$tmp"
+            as_root install -D -m 0644 "$tmp" "$polkit_dropin" || { rm -f "$tmp"; die "Couldn't write $polkit_dropin: polkit can't reach the key yet."; }
+            rm -f "$tmp"
+        fi
         reload_systemd
     fi
     [[ -n $(u2f_lines) ]] || die "sudo and polkit still don't reach pam_u2f: check that they include system-auth."
@@ -674,7 +681,9 @@ resident_re='^id_(ed25519_sk|ecdsa_sk)_rk(_[A-Za-z0-9._@:-]+)?$'
 marker="# Written by ujust security-key-ssh (dakota-inspiron-5490); remove this line to keep your edits."
 # What the recipe wrote while it was called yubikey-ssh; still ours.
 old_marker="# Written by ujust yubikey-ssh (dakota-inspiron-5490); remove this line to keep your edits."
-control_dir="security-key/control"
+# Short on purpose: ssh's socket path (this, %C's 40 characters and a 17
+# character temporary suffix) has to fit in 107 characters with $HOME.
+control_dir="sk"
 old_control_dir="yubikey/control"
 
 # A resident key's application, read from its public key (the comment can be
@@ -754,7 +763,7 @@ drop_in_state() {
     drop_state="" drop_login="" drop_port="" drop_minutes=0 drop_names=()
     [[ -e $path || -L $path ]] || { drop_state=missing; return 0; }
     [[ -f $path && ! -L $path ]] || { drop_state=foreign; return 0; }
-    first=$(head -n1 "$path")
+    first=$(head -n1 "$path" 2>/dev/null) || { drop_state=foreign; return 0; } # unreadable
     [[ $first == "$marker" || $first == "$old_marker" ]] || { drop_state=foreign; return 0; }
     while IFS= read -r line; do
         case $line in
