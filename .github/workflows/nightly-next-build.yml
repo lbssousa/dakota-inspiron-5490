@@ -33,7 +33,7 @@ permissions:
 jobs:
   dispatch:
     name: Trigger next branch build
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       # Don't stack dispatches behind an in-flight build. Without this,
       # every nightly run queues another one whenever a build takes
