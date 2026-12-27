@@ -2,9 +2,12 @@
   $schema: "https://docs.renovatebot.com/renovate-schema.json",
   extends: ["config:recommended"],
   // Renovate's "dockerfile" manager recognizes `image:tag@sha256:digest`
-  // references not just in FROM but also in ARG default values (the
-  // BASE_IMAGE / BASE_IMAGE_GAMING lines in the Containerfile), and
-  // opens a PR when the upstream digest changes. CI (build.yml) builds
+  // references not just in FROM but also in the default value of an ARG
+  // that a FROM uses (BASE_IMAGE in the Containerfile), and opens a PR
+  // when the upstream digest changes. No FROM uses BASE_IMAGE_GAMING
+  // (build.yml reads it and passes it as BASE_IMAGE), so that manager
+  // skips it: the customManagers entry below picks it up instead, and
+  // the gaming rules match "custom.regex". CI (build.yml) builds
   // and publishes both variants from that PR; there's no "silent"
   // automatic rebuild without a reviewable PR.
   //
@@ -25,6 +28,16 @@
   // describe the `main` pins. The `next` branch's :next digests are
   // bumped by hand — which is tolerable because upstream rebuilds
   // :next nightly, so the branch is never more than a build behind.
+  customManagers: [
+    {
+      customType: "regex",
+      managerFilePatterns: ["/^Containerfile$/"],
+      matchStrings: [
+        "ARG BASE_IMAGE_GAMING=(?<depName>[^:@\\s]+):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[a-f0-9]{64})",
+      ],
+      datasourceTemplate: "docker",
+    },
+  ],
   packageRules: [
     {
       matchManagers: ["dockerfile"],
@@ -34,7 +47,7 @@
       commitMessagePrefix: "chore(base):",
     },
     {
-      matchManagers: ["dockerfile"],
+      matchManagers: ["custom.regex"],
       matchPackageNames: ["ghcr.io/projectbluefin/dakota-gaming"],
       matchCurrentValue: "testing",
       groupName: "dakota gaming base image (:testing)",
@@ -48,7 +61,7 @@
       commitMessagePrefix: "chore(base-next):",
     },
     {
-      matchManagers: ["dockerfile"],
+      matchManagers: ["custom.regex"],
       matchPackageNames: ["ghcr.io/projectbluefin/dakota-gaming"],
       matchCurrentValue: "next",
       groupName: "dakota gaming base image (:next)",
