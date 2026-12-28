@@ -239,7 +239,7 @@ RUN set -eux; \
 # changes, and why the package list below is ABI-relevant rather than
 # merely sufficient to compile.
 # ---------------------------------------------------------------------
-FROM fedora:44 AS kernel-src-builder
+FROM fedora:46 AS kernel-src-builder
 # dwarves (i.e. pahole) is not a nicety here — leaving it out silently
 # changes the module ABI. CONFIG_DEBUG_INFO_BTF `depends on
 # PAHOLE_VERSION >= 122`, and scripts/pahole-version.sh reports 0 when
@@ -419,7 +419,7 @@ RUN set -eux; \
 # unresolved externals — but codegen stays unobserved, and only real
 # hardware answers it. See README.md, "Known limitations".
 # ---------------------------------------------------------------------
-FROM fedora:44 AS nvidia-builder
+FROM fedora:46 AS nvidia-builder
 ARG NVIDIA_VERSION
 # gcc/binutils now come from Fedora (the experiment above). python3 runs
 # scripts/module-abi.py, which build-nvidia.sh invokes on the freshly
@@ -449,7 +449,7 @@ RUN chmod +x /build-nvidia.sh && /build-nvidia.sh "${NVIDIA_VERSION}" /kernel-sr
 # Builds without it fail unless ALLOW_UNSIGNED_MODULES=1 (local tests
 # only; CI never sets it).
 # ---------------------------------------------------------------------
-FROM fedora:44 AS nvidia-signer
+FROM fedora:46 AS nvidia-signer
 ARG ALLOW_UNSIGNED_MODULES=0
 RUN dnf install -y openssl kmod && dnf clean all
 COPY --from=nvidia-builder /out/ /out/
@@ -480,7 +480,7 @@ RUN --mount=type=secret,id=module_signing_key,required=false \
 # /usr/local that would need an LD_LIBRARY_PATH override to be picked
 # up by fprintd.
 # ---------------------------------------------------------------------
-FROM fedora:44 AS libfprint-builder
+FROM fedora:46 AS libfprint-builder
 ARG LIBFPRINT_REPO
 ARG LIBFPRINT_REF
 RUN dnf install -y meson gcc gcc-c++ ninja-build pkgconf-pkg-config \
@@ -515,7 +515,7 @@ RUN libdir="$(cat /libfprint-libdir)" && \
 # pamu2fcfg has no such ambiguity — CMake's default GNUInstallDirs
 # always resolves its bin dir to /usr/bin here.
 # ---------------------------------------------------------------------
-FROM fedora:44 AS pam-u2f-builder
+FROM fedora:46 AS pam-u2f-builder
 ARG PAM_U2F_REPO
 ARG PAM_U2F_REF
 RUN dnf install -y cmake gcc make pkgconf-pkg-config pam-devel \
@@ -550,7 +550,7 @@ RUN pamdir="$(cat /pam-u2f-libdir)" && \
 # Paths match the base's build (/usr/libexec helpers, /etc/ssh config).
 # The tarball is pinned by checksum rather than PGP signature.
 # ---------------------------------------------------------------------
-FROM fedora:44 AS openssh-builder
+FROM fedora:46 AS openssh-builder
 ARG OPENSSH_VERSION
 ARG OPENSSH_SHA256
 RUN dnf install -y gcc make openssl-devel zlib-devel libfido2-devel patch curl && \
@@ -586,7 +586,7 @@ RUN set -eux; \
 # these two). find_program() resolves ssh-agent/ssh-add to /usr/bin,
 # which is where the base has them too.
 # ---------------------------------------------------------------------
-FROM fedora:44 AS gcr-builder
+FROM fedora:46 AS gcr-builder
 ARG GCR_REPO
 ARG GCR_REF
 RUN dnf install -y meson ninja-build gcc git gettext pkgconf-pkg-config \
@@ -628,7 +628,7 @@ RUN set -eux; \
 # Fedora's fusermount (FUSE 2) is NOT shipped: the base's setuid
 # fusermount3 stays the only mount helper.
 # ---------------------------------------------------------------------
-FROM fedora:44 AS libfuse2-builder
+FROM fedora:46 AS libfuse2-builder
 RUN dnf install -y fuse-libs && dnf clean all && \
     install -D -m0755 /usr/lib64/libfuse.so.2.9.9 \
         /out/usr/lib/x86_64-linux-gnu/libfuse.so.2.9.9 && \
